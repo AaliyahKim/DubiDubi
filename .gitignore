@@ -1,0 +1,8 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+outputs/*.log
+outputs/*.pid
+outputs/cache.json
+.DS_Store

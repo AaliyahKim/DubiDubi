@@ -1,0 +1,715 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+from src.persona import Persona
+from src.route_planner import RoutePlan
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(PROJECT_ROOT / ".env")
+
+
+FORBIDDEN_TERMS = [
+    "价格",
+    "库存",
+    "联系方式",
+    "微信",
+    "电话",
+    "绝对化承诺",
+    "必瘦",
+    "全网最低",
+    "必买",
+    "最低价",
+    "仅剩",
+    "库存不多",
+    "加微信",
+    "私信下单",
+    "保证",
+    "100%",
+    "闭眼入",
+    "绝绝子",
+    "YYDS",
+    "yyds",
+    "夸张承诺",
+    "导购姓名",
+    "DA工号",
+    "DA 工号",
+    "导购ID",
+    "导购 ID",
+    "内部门店编号",
+    "内部账号ID",
+    "内部账号 ID",
+    "买爆",
+    "必须买",
+]
+
+SENSITIVE_FIELD_NAMES = [
+    "导购姓名",
+    "DA工号",
+    "导购ID",
+    "导购 ID",
+    "门店编号",
+    "内部门店编号",
+    "内部账号编号",
+    "内部账号ID",
+    "内部账号 ID",
+]
+
+TITLE_TYPES = ["场景切入型", "试穿反馈型", "反差型", "搭配建议型", "人群推荐型", "卖点直给型"]
+
+SCENE_KEYWORDS = [
+    "通勤",
+    "上班",
+    "办公室",
+    "空调房",
+    "见客户",
+    "出门",
+    "逛街",
+    "约会",
+    "聚会",
+    "旅行",
+    "周末",
+    "日常",
+    "早晚温差",
+    "南方",
+    "北方",
+    "春夏",
+    "秋冬",
+    "单穿",
+    "叠穿",
+    "城市",
+]
+
+STYLING_KEYWORDS = [
+    "搭",
+    "搭配",
+    "配",
+    "下装",
+    "半裙",
+    "牛仔",
+    "西装裤",
+    "阔腿裤",
+    "短裤",
+    "鞋",
+    "包",
+    "内搭",
+    "外套",
+    "叠穿",
+    "单穿",
+    "成套",
+    "下半身",
+]
+
+
+def _yes_no(value: bool) -> str:
+    return "是" if value else "否"
+
+
+@dataclass(frozen=True)
+class GeneratedCopy:
+    title: str
+    body: str
+    llm_prompt: str
+    generator: str
+    generation_mode: str
+    llm_success: bool | None = None
+    llm_error: str = ""
+    used_primary_point: str = ""
+    used_secondary_point: str = ""
+    style_reason: str = ""
+    content_angle: str = ""
+    title_type: str = ""
+    persona_usage: str = ""
+    xhs_quality_reason: str = ""
+    body_char_count: int = 0
+    is_content_short: bool = False
+    is_selling_point_weak: bool = False
+    is_missing_scene: bool = False
+    is_missing_styling_suggestion: bool = False
+    has_forbidden_term: bool = False
+    has_internal_info_leak: bool = False
+    has_stiff_persona_insert: bool = False
+    raw_llm_response: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        if self.llm_success is None:
+            llm_success_text = "不适用"
+        else:
+            llm_success_text = "是" if self.llm_success else "否"
+
+        return {
+            "生成模式": self.generation_mode,
+            "生成标题": self.title,
+            "生成正文": self.body,
+            "LLM Prompt预留": self.llm_prompt,
+            "生成方式": self.generator,
+            "是否 LLM 生成成功": llm_success_text,
+            "LLM 错误信息": self.llm_error,
+            "使用主卖点": self.used_primary_point,
+            "使用辅卖点": self.used_secondary_point,
+            "人设匹配理由": self.style_reason,
+            "标题类型": self.title_type,
+            "内容角度": self.content_angle,
+            "小红书质量理由": self.xhs_quality_reason,
+            "人设使用说明": self.persona_usage,
+            "正文字数": self.body_char_count,
+            "是否内容偏短": _yes_no(self.is_content_short),
+            "是否卖点弱": _yes_no(self.is_selling_point_weak),
+            "是否缺少场景": _yes_no(self.is_missing_scene),
+            "是否缺少搭配建议": _yes_no(self.is_missing_styling_suggestion),
+            "是否出现禁用词": _yes_no(self.has_forbidden_term),
+            "是否泄露内部信息": _yes_no(self.has_internal_info_leak),
+            "是否人设植入生硬": _yes_no(self.has_stiff_persona_insert),
+        }
+
+
+def _point(points: list[dict[str, str]], index: int) -> dict[str, str]:
+    if not points:
+        return {
+            "卖点名称": "商品整体质感",
+            "卖点类型": "综合卖点",
+            "用户价值": "日常更好搭",
+            "卖点描述": "适合日常穿搭",
+        }
+    return points[index % len(points)]
+
+
+def _limit(text: str, max_len: int) -> str:
+    text = " ".join(str(text).split())
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1].rstrip("，。；、 ") + "…"
+
+
+def sanitize_copy(text: str) -> str:
+    cleaned = text
+    for term in sorted(FORBIDDEN_TERMS, key=len, reverse=True):
+        cleaned = cleaned.replace(term, "")
+    return " ".join(cleaned.split())
+
+
+def _point_name(point: dict[str, str]) -> str:
+    return point.get("卖点名称", "").strip()
+
+
+def _soft_persona_reference(persona: Persona) -> str:
+    height_match = re.search(r"(\d{2,3})\s*cm", persona.height_weight, flags=re.IGNORECASE)
+    height_desc = "常规身高"
+    if height_match:
+        height = int(height_match.group(1))
+        if height <= 160:
+            height_desc = "小个子或小骨架视角"
+        elif height >= 168:
+            height_desc = "偏高个子视角"
+        else:
+            height_desc = "中等身高视角"
+    return f"{height_desc}，常穿尺码区间：{persona.size}"
+
+
+def _format_persona(persona: Persona) -> dict[str, str]:
+    return {
+        "身材尺码参考": _soft_persona_reference(persona),
+        "穿搭风格": persona.style,
+        "表达语气": persona.tone,
+        "避开语气": persona.avoid_tone,
+        "内容视角": persona.content_angle,
+        "使用原则": "只影响表达视角和关注点，不得在标题或正文暴露导购姓名、工号、门店、内部账号等身份信息。",
+    }
+
+
+def _sensitive_values(row: dict[str, Any], persona: Persona) -> list[str]:
+    values: list[str] = []
+    for value in [persona.guide_name, persona.guide_id]:
+        cleaned = str(value).strip()
+        if cleaned:
+            values.append(cleaned)
+
+    for field_name in SENSITIVE_FIELD_NAMES:
+        value = str(row.get(field_name, "")).strip()
+        if value:
+            values.append(value)
+
+    return sorted(set(values), key=len, reverse=True)
+
+
+def sanitize_sensitive_copy(text: str, row: dict[str, Any], persona: Persona) -> str:
+    cleaned = text
+    for value in _sensitive_values(row, persona):
+        cleaned = cleaned.replace(value, "")
+    return " ".join(cleaned.split())
+
+
+def sanitize_output_text(text: str, row: dict[str, Any], persona: Persona) -> str:
+    return sanitize_sensitive_copy(sanitize_copy(text), row, persona)
+
+
+def build_llm_prompt(
+    row: dict[str, Any],
+    persona: Persona,
+    points: list[dict[str, str]],
+    plan: RoutePlan,
+) -> str:
+    primary = _point(points, plan.primary_point_index)
+    secondary = _point(points, plan.secondary_point_index)
+    payload = {
+        "导购固定人设": _format_persona(persona),
+        "城市": row.get("城市", ""),
+        "款号SKU": row.get("款号", ""),
+        "必买理由结构化结果": points,
+        "本次主卖点": primary,
+        "辅助卖点": secondary,
+        "场景变量": plan.scene,
+        "文案结构变量": plan.structure,
+        "语气变量": plan.tone,
+        "卖点路线": f"{plan.route_id}-{plan.route_name}",
+        "标题类型候选": TITLE_TYPES,
+        "禁写规则": FORBIDDEN_TERMS,
+    }
+    return (
+        "你是资深小红书服饰种草内容编辑，不是电商详情页文案。"
+        "请把商品卖点转译成真实试穿感、生活场景和搭配建议。\n\n"
+        "核心目标：标题和正文要像真实小红书服饰分享，真实、克制、有网感、有信息密度，不能像品牌官方广告。\n\n"
+        "导购人设使用规则：\n"
+        "1. 导购人设只用于决定语气、关注点、试穿视角、尺码参考和搭配建议。\n"
+        "2. 禁止在 title/body 中写导购姓名、DA 工号、导购 ID、门店编号、内部账号编号等内部管理字段。\n"
+        "3. 城市、身材、常穿尺码、穿衣风格只能软植入，不能生硬罗列。\n"
+        "4. 不要写“我身高 162cm，体重 48kg，穿 XS”这类句子；要写成“我这种小骨架穿也不会压个子”“上身不会很挑身材”。\n\n"
+        "标题要求：\n"
+        "1. 控制在 20 字以内，优先 12-20 字。\n"
+        "2. 轮换标题类型：场景切入型、试穿反馈型、反差型、搭配建议型、人群推荐型、卖点直给型。\n"
+        "3. 标题必须尽量符合公式：1 个轻量 emoji + 1 个数字 + 服饰关键词 + 情感/判断，例如“🧊1件空调房软T”“👕3个细节显干净”。\n"
+        "4. 避免“高级质感百搭上衣”“时尚舒适潮流单品”“必入爆款推荐”“闭眼冲的神仙 T 恤”。\n\n"
+        "正文要求：\n"
+        "1. 目标 120-180 字，最长不超过 300 字。\n"
+        "2. 必须包含：1 个使用场景、1 个主卖点、1 个上身感受、1 个搭配建议、1 个适合人群或购买建议。\n"
+        "3. 建议四句结构：场景/试穿感切入；主卖点转译为用户感受；补充版型/材质/设计或搭配；适合人群/试穿建议。\n"
+        "4. 不要堆砌原始卖点，要转成用户能感知的语言。\n"
+        "5. 卖点转译参考：匹马棉=摸起来更顺滑、质感比普通棉更细；宽松版型=不贴身、日常更松弛；撞色丝巾领=领口更精致，不像普通基础款。\n\n"
+        "语气要求：\n"
+        "素人真实型像试完后的反馈；导购专业型强调版型、材质、搭配建议；闺蜜推荐型像给朋友建议但不嗲；理性测评型克制说明优点和适合人群。\n\n"
+        "禁写规则：不得出现价格、库存、联系方式、微信、电话、全网最低、必买、闭眼入、绝绝子、YYDS、夸张承诺、导购姓名、DA 工号、门店编号、内部账号 ID。\n\n"
+        "只能输出合法 JSON，不要输出 Markdown、解释、代码块或额外文字。输出格式必须是：\n"
+        "{"
+        '"title":"18到20字小红书标题",'
+        '"body":"120到300字正文",'
+        '"content_angle":"内容角度，例如通勤试穿/材质质感/版型包容/搭配建议",'
+        '"title_type":"标题类型",'
+        '"used_selling_points":["主卖点","辅卖点"],'
+        '"persona_usage":"说明人设如何影响语气，但不要出现姓名和工号",'
+        '"xhs_quality_reason":"一句话说明为什么像小红书"'
+        "}\n\n"
+        "输入信息：\n"
+        f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
+    )
+
+
+def _extract_json_text(raw_text: str) -> str:
+    text = raw_text.strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1).strip()
+
+    if text.startswith("{") and text.endswith("}"):
+        return text
+
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("模型未返回 JSON 对象。")
+
+    depth = 0
+    in_string = False
+    escape = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if escape:
+            escape = False
+            continue
+        if char == "\\":
+            escape = True
+            continue
+        if char == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+
+    raise ValueError("未能从模型响应中提取完整 JSON。")
+
+
+def parse_llm_json(raw_text: str) -> dict[str, Any]:
+    json_text = _extract_json_text(raw_text)
+    data = json.loads(json_text)
+    if not isinstance(data, dict):
+        raise ValueError("模型 JSON 顶层不是对象。")
+    return data
+
+
+def _get_llm_timeout() -> float:
+    raw_timeout = os.getenv("LLM_TIMEOUT", "30").strip() or "30"
+    try:
+        return float(raw_timeout)
+    except ValueError as exc:
+        raise ValueError("LLM_TIMEOUT 必须是数字。") from exc
+
+
+def _load_llm_config() -> dict[str, str | float | None]:
+    load_dotenv(PROJECT_ROOT / ".env", override=True)
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    base_url = os.getenv("LLM_BASE_URL", "").strip() or None
+    model = os.getenv("LLM_MODEL", "").strip()
+    timeout = _get_llm_timeout()
+    return {
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": model,
+        "timeout": timeout,
+    }
+
+
+def _body_char_count(text: str) -> int:
+    return len(re.sub(r"\s+", "", text))
+
+
+def _contains_any(text: str, keywords: list[str]) -> bool:
+    normalized = text.lower()
+    return any(keyword and keyword.lower() in normalized for keyword in keywords)
+
+
+def _point_keywords(point: dict[str, str]) -> list[str]:
+    source = " ".join(
+        [
+            point.get("卖点名称", ""),
+            point.get("卖点类型", ""),
+            point.get("用户价值", ""),
+            point.get("卖点描述", ""),
+        ]
+    )
+    chunks = re.split(r"[，,。；;、\s/｜|]+", source)
+    stop_words = {"综合卖点", "设计卖点", "材质卖点", "版型卖点", "用户价值", "描述", "适合", "日常"}
+    keywords = [chunk.strip() for chunk in chunks if len(chunk.strip()) >= 2 and chunk.strip() not in stop_words]
+    point_name = point.get("卖点名称", "").strip()
+    if point_name:
+        keywords.insert(0, point_name)
+    return list(dict.fromkeys(keywords))
+
+
+def _has_primary_point(text: str, primary: dict[str, str]) -> bool:
+    keywords = _point_keywords(primary)
+    return _contains_any(text, keywords[:8])
+
+
+def _has_internal_info(text: str, row: dict[str, Any], persona: Persona) -> bool:
+    if _contains_any(text, _sensitive_values(row, persona)):
+        return True
+    internal_patterns = [
+        r"\bDA\s*[-_]?\s*\d{3,}\b",
+        r"\bG\s*\d{3,}\b",
+        r"导购\s*ID",
+        r"导购ID",
+        r"门店\s*(编号|ID|id)?\s*[A-Za-z0-9_-]{3,}",
+        r"内部账号",
+        r"内部门店",
+    ]
+    return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in internal_patterns)
+
+
+def _has_stiff_persona_insert(text: str) -> bool:
+    stiff_patterns = [
+        r"我.{0,8}身高.{0,24}体重.{0,24}穿.{0,10}(码|xs|s|m|l|xl)",
+        r"身高\s*\d{2,3}\s*cm.{0,20}体重\s*\d{2,3}",
+        r"\d{2,3}\s*cm\s*/\s*\d{2,3}\s*kg",
+        r"我常穿\s*(XS|S|M|L|XL|XXL|\d{2,3})\s*码",
+    ]
+    return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in stiff_patterns)
+
+
+def evaluate_copy_quality(
+    title: str,
+    body: str,
+    row: dict[str, Any],
+    persona: Persona,
+    primary: dict[str, str],
+    plan: RoutePlan,
+    raw_title: str | None = None,
+    raw_body: str | None = None,
+) -> dict[str, bool | int]:
+    final_text = f"{title}\n{body}"
+    raw_text = f"{raw_title if raw_title is not None else title}\n{raw_body if raw_body is not None else body}"
+    scene_keywords = list(dict.fromkeys([plan.scene, *SCENE_KEYWORDS]))
+    body_count = _body_char_count(body)
+    has_forbidden = _contains_any(raw_text, FORBIDDEN_TERMS) or _contains_any(final_text, FORBIDDEN_TERMS)
+    has_internal = _has_internal_info(raw_text, row, persona) or _has_internal_info(final_text, row, persona)
+
+    return {
+        "body_char_count": body_count,
+        "is_content_short": body_count < 100,
+        "is_selling_point_weak": not _has_primary_point(final_text, primary),
+        "is_missing_scene": not _contains_any(final_text, scene_keywords),
+        "is_missing_styling_suggestion": not _contains_any(final_text, STYLING_KEYWORDS),
+        "has_forbidden_term": has_forbidden,
+        "has_internal_info_leak": has_internal,
+        "has_stiff_persona_insert": _has_stiff_persona_insert(raw_text) or _has_stiff_persona_insert(final_text),
+    }
+
+
+def _default_title_type(plan: RoutePlan) -> str:
+    route_to_title_type = {
+        "A": "卖点直给型",
+        "B": "场景切入型",
+        "C": "试穿反馈型",
+        "D": "搭配建议型",
+        "E": "反差型",
+    }
+    return route_to_title_type.get(plan.route_id, "场景切入型")
+
+
+def _default_content_angle(plan: RoutePlan, primary: dict[str, str]) -> str:
+    point_type = primary.get("卖点类型", "综合卖点").replace("卖点", "")
+    if plan.route_id == "D":
+        return "搭配建议"
+    if "版型" in point_type:
+        return "版型包容"
+    if "材质" in point_type:
+        return "材质质感"
+    return f"{plan.scene}试穿"
+
+
+def generate_copy_template(
+    row: dict[str, Any],
+    persona: Persona,
+    points: list[dict[str, str]],
+    plan: RoutePlan,
+    generation_mode: str = "模板生成",
+    generator: str = "template-v1",
+    llm_success: bool | None = None,
+    llm_error: str = "",
+) -> GeneratedCopy:
+    sku = str(row.get("款号", "")).strip() or "这件单品"
+    city = str(row.get("城市", "")).strip() or persona.city or "日常"
+    primary = _point(points, plan.primary_point_index)
+    secondary = _point(points, plan.secondary_point_index)
+    primary_name = primary["卖点名称"]
+    secondary_name = secondary["卖点名称"]
+    persona_hint = "我这种小骨架穿也不会压个子" if "小个子" in persona.style or persona.size in {"XS/S", "XS", "S"} else "上身不会很挑身材"
+
+    title_templates = {
+        "A": f"{sku}的{primary_name}，很适合日常",
+        "B": f"{plan.scene}可以看这件{sku}",
+        "C": f"试穿后发现{primary_name}加分",
+        "D": f"{sku}这样搭，更显质感",
+        "E": f"被{primary_name}这个细节打动",
+    }
+
+    route_bodies = {
+        "A": (
+            f"{sku}这一版我会先看{primary_name}：{primary['用户价值']}。"
+            f"再加上{secondary_name}，整体不会只停留在好看，穿到{plan.scene}也更稳。"
+            f"按{persona.style}的思路，下面配利落下装就很完整。"
+        ),
+        "B": (
+            f"{city}最近这种{plan.scene}，我会更在意衣服是不是省心。"
+            f"{sku}的{primary_name}解决的是{primary['用户价值']}，{secondary_name}又把细节补足。"
+            f"不是很用力的款，但上身会显得干净有章法。"
+        ),
+        "C": (
+            f"试穿这件{sku}，最明显的是{primary_name}。"
+            f"{primary['卖点描述'] or primary['用户价值']}，配合{secondary_name}，日常穿起来更有松弛感。"
+            f"{persona_hint}，适合喜欢{persona.style}的人参考。"
+        ),
+        "D": (
+            f"这件{sku}可以走一套很省心的搭配：上半身突出{primary_name}，下装保持简洁。"
+            f"{primary['用户价值']}是主线，{secondary_name}负责增加层次。"
+            f"去{plan.scene}不用想太多，也能保持得体。"
+        ),
+        "E": (
+            f"我会把{sku}的重点放在{primary_name}这个细节上。"
+            f"它带来的感受是{primary['用户价值']}，不是一眼很吵的设计。"
+            f"加上{secondary_name}，整件衣服更适合做衣橱里的高频款。"
+        ),
+    }
+
+    llm_prompt = build_llm_prompt(row, persona, points, plan)
+    title = _limit(sanitize_output_text(title_templates.get(plan.route_id, title_templates["A"]), row, persona), 20)
+    body = _limit(sanitize_output_text(route_bodies.get(plan.route_id, route_bodies["A"]), row, persona), 300)
+    quality = evaluate_copy_quality(title, body, row, persona, primary, plan)
+
+    return GeneratedCopy(
+        title=title,
+        body=body,
+        llm_prompt=llm_prompt,
+        generator=generator,
+        generation_mode=generation_mode,
+        llm_success=llm_success,
+        llm_error=llm_error,
+        used_primary_point=primary_name,
+        used_secondary_point=secondary_name,
+        style_reason=f"贴合{persona.style}与{persona.tone}",
+        content_angle=_default_content_angle(plan, primary),
+        title_type=_default_title_type(plan),
+        persona_usage=f"以{persona.tone}表达，关注{persona.content_angle}",
+        xhs_quality_reason="用试穿场景、上身感和搭配建议组织内容",
+        **quality,
+    )
+
+
+def generate_template_copy(
+    row: dict[str, Any],
+    persona: Persona,
+    points: list[dict[str, str]],
+    plan: RoutePlan,
+) -> GeneratedCopy:
+    """Backward-compatible alias for POC 0.1."""
+    return generate_copy_template(row, persona, points, plan)
+
+
+def _normalize_used_points(
+    data: dict[str, Any],
+    primary_name: str,
+    secondary_name: str,
+) -> tuple[str, str]:
+    used = data.get("used_selling_points", [])
+    if isinstance(used, str):
+        used = [used]
+    if not isinstance(used, list):
+        used = []
+
+    cleaned = [str(item).strip() for item in used if str(item).strip()]
+    used_primary = cleaned[0] if cleaned else primary_name
+    used_secondary = cleaned[1] if len(cleaned) > 1 else secondary_name
+    return used_primary, used_secondary
+
+
+def generate_copy_llm(
+    row: dict[str, Any],
+    persona: Persona,
+    points: list[dict[str, str]],
+    plan: RoutePlan,
+) -> GeneratedCopy:
+    prompt = build_llm_prompt(row, persona, points, plan)
+    primary = _point(points, plan.primary_point_index)
+    secondary = _point(points, plan.secondary_point_index)
+    primary_name = _point_name(primary)
+    secondary_name = _point_name(secondary)
+
+    try:
+        config = _load_llm_config()
+        api_key = str(config["api_key"] or "")
+        model = str(config["model"] or "")
+        if not api_key:
+            raise ValueError("未配置 LLM_API_KEY，已回退模板生成。")
+        if not model:
+            raise ValueError("未配置 LLM_MODEL，已回退模板生成。")
+
+        from openai import OpenAI
+
+        client_kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "timeout": config["timeout"],
+        }
+        if config["base_url"]:
+            client_kwargs["base_url"] = config["base_url"]
+
+        client = OpenAI(**client_kwargs)
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "你只输出合法 JSON，禁止输出 Markdown 或额外解释。",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.75,
+        )
+        raw_content = response.choices[0].message.content or ""
+        data = parse_llm_json(raw_content)
+
+        raw_title = str(data.get("title", ""))
+        raw_body = str(data.get("body", ""))
+        title = _limit(sanitize_output_text(raw_title, row, persona), 20)
+        body = _limit(sanitize_output_text(raw_body, row, persona), 300)
+        if not title or not body:
+            raise ValueError("模型 JSON 缺少 title 或 body。")
+
+        used_primary, used_secondary = _normalize_used_points(data, primary_name, secondary_name)
+        persona_usage = _limit(
+            sanitize_output_text(str(data.get("persona_usage") or data.get("style_reason", "")), row, persona),
+            50,
+        )
+        content_angle = _limit(
+            sanitize_output_text(str(data.get("content_angle", "")), row, persona),
+            30,
+        ) or _default_content_angle(plan, primary)
+        title_type = str(data.get("title_type", "")).strip() or _default_title_type(plan)
+        xhs_quality_reason = _limit(
+            sanitize_output_text(str(data.get("xhs_quality_reason", "")), row, persona),
+            60,
+        )
+        quality = evaluate_copy_quality(
+            title=title,
+            body=body,
+            row=row,
+            persona=persona,
+            primary=primary,
+            plan=plan,
+            raw_title=raw_title,
+            raw_body=raw_body,
+        )
+
+        return GeneratedCopy(
+            title=title,
+            body=body,
+            llm_prompt=prompt,
+            generator="llm-openai-compatible",
+            generation_mode="大模型生成",
+            llm_success=True,
+            llm_error="",
+            used_primary_point=used_primary,
+            used_secondary_point=used_secondary,
+            style_reason=persona_usage,
+            content_angle=content_angle,
+            title_type=title_type,
+            persona_usage=persona_usage,
+            xhs_quality_reason=xhs_quality_reason,
+            raw_llm_response=raw_content,
+            **quality,
+        )
+    except Exception as exc:  # noqa: BLE001 - one row should not break the whole batch.
+        return generate_copy_template(
+            row=row,
+            persona=persona,
+            points=points,
+            plan=plan,
+            generation_mode="大模型生成",
+            generator="template-v1-fallback",
+            llm_success=False,
+            llm_error=str(exc),
+        )
+
+
+def generate_copy(
+    row: dict[str, Any],
+    persona: Persona,
+    points: list[dict[str, str]],
+    plan: RoutePlan,
+    use_llm: bool = False,
+    generation_mode: str = "模板生成",
+) -> GeneratedCopy:
+    if use_llm or generation_mode == "大模型生成":
+        return generate_copy_llm(row, persona, points, plan)
+
+    return generate_copy_template(row, persona, points, plan)
