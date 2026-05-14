@@ -133,6 +133,21 @@ def append_dedup_columns(
     semantic_threshold: float = 0.78,
 ) -> pd.DataFrame:
     result = df.copy()
+    _dedup_cols = [
+        "最大相似度",
+        "最相似行号",
+        "重复风险",
+        "处理建议",
+        "最大语义相似度",
+        "语义最相似行号",
+        "最相似文本摘要",
+        "语义超阈",
+        "是否疑似重复",
+        "重复原因",
+    ]
+    for c in _dedup_cols:
+        if c in result.columns:
+            result = result.drop(columns=[c])
     texts = (result[title_col].fillna("") + "\n" + result[body_col].fillna("")).tolist()
     titles = result[title_col].fillna("").astype(str).tolist()
 

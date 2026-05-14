@@ -69,6 +69,7 @@ def main() -> None:
         "max_workers": 3,
         "llm_use_cache": True,
         "llm_cache_dir": cache_dir,
+        "enable_directed_rewrite": False,
     }
 
     r1 = process_dataframe(df, **common)

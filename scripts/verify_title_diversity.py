@@ -34,6 +34,7 @@ def main() -> None:
         max_rows=30,
         enable_semantic=False,
         perf_out=perf,
+        enable_directed_rewrite=False,
     )
 
     for _, row in out.iterrows():

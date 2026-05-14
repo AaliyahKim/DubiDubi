@@ -18,16 +18,84 @@ load_dotenv(BASE_DIR / ".env")
 
 
 st.set_page_config(
-    page_title="小红书 AI 文案去重 POC",
+    page_title="小红书 AI 文案-POC",
     layout="wide",
 )
 
-st.title("小红书 AI 文案去重 POC")
-st.caption("人设固定 · 卖点结构化 · 路线变量分流 · 模板/大模型生成 · n-gram + 语义相似度去重检测")
+st.title("小红书 AI 文案-POC")
+st.markdown(
+    "基于商品必买理由与导购固定人设，自动生成小红书文案，并通过字面重复、语义相似度和定向重写机制降低内容重复。"
+)
+
+
+def _guide_display_cell(row: pd.Series) -> str:
+    name = str(row.get("导购姓名", "") or "").strip()
+    da = str(row.get("DA工号", "") or "").strip()
+    gid = str(row.get("导购ID", "") or "").strip() if "导购ID" in row.index else ""
+    if name and da:
+        return f"{name}（{da}）"
+    if da:
+        return da
+    if gid:
+        return gid
+    if name:
+        return name
+    return str(row.get("人设ID", "") or "").strip() or "—"
+
+
+def _business_summary_table(df: pd.DataFrame) -> pd.DataFrame:
+    """业务演示用列（不改写底层 result_df）。"""
+    main_sp = "使用主卖点" if "使用主卖点" in df.columns else "主卖点名称"
+    out = pd.DataFrame(
+        {
+            "导购标识或导购ID": df.apply(_guide_display_cell, axis=1),
+            "款号": df["款号"] if "款号" in df.columns else "",
+            "标题": df["生成标题"] if "生成标题" in df.columns else "",
+            "正文": df["生成正文"] if "生成正文" in df.columns else "",
+            "主卖点": df[main_sp] if main_sp in df.columns else "",
+            "内容角度": df["内容角度"] if "内容角度" in df.columns else "",
+            "重复原因": df["重复原因"] if "重复原因" in df.columns else "",
+            "是否重写": df["是否触发重写"] if "是否触发重写" in df.columns else "否",
+            "最终是否通过": df["最终是否通过"] if "最终是否通过" in df.columns else "",
+        }
+    )
+    return out
+
+
+def _rewrite_explain_table(df: pd.DataFrame) -> pd.DataFrame:
+    """去重与重写说明 Tab。"""
+    base_cols = ["重复原因", "重写前标题", "重写后标题", "重写前正文", "重写后正文", "最终是否通过"]
+    avail = [c for c in base_cols if c in df.columns]
+    if not avail:
+        return pd.DataFrame()
+    view = df[avail].copy()
+    if "生成标题" in df.columns and "重写后标题" in view.columns:
+        t = view["重写后标题"].fillna("").astype(str).str.strip()
+        view["重写后标题"] = t.where(t != "", df["生成标题"].reindex(view.index))
+    if "生成正文" in df.columns and "重写后正文" in view.columns:
+        b = view["重写后正文"].fillna("").astype(str).str.strip()
+        view["重写后正文"] = b.where(b != "", df["生成正文"].reindex(view.index))
+    return view
+
+
+def _business_core_counts(df: pd.DataFrame, perf: dict | None) -> tuple[int, int, float, int, int, float]:
+    total = int(len(df))
+    if total == 0:
+        return 0, 0, 0.0, 0, 0, 0.0
+    pass_s = df["最终是否通过"].astype(str) if "最终是否通过" in df.columns else pd.Series(["否"] * total)
+    final_ok = int((pass_s == "是").sum())
+    rate = final_ok / total if total else 0.0
+    sus = df["是否疑似重复"].astype(str) if "是否疑似重复" in df.columns else pd.Series(["否"] * total)
+    suspected = int((sus == "是").sum())
+    rw_s = df["是否触发重写"].astype(str) if "是否触发重写" in df.columns else pd.Series(["否"] * total)
+    auto_rw = int((rw_s == "是").sum())
+    elapsed = float(perf.get("elapsed_seconds", 0.0) or 0.0) if perf else 0.0
+    return total, final_ok, rate, suspected, auto_rw, elapsed
 
 
 with st.sidebar:
     st.header("运行参数")
+    display_mode = st.radio("展示模式", ["业务演示模式", "技术验证模式"], index=0, horizontal=True)
     generation_mode = st.radio("生成模式", ["模板生成", "大模型生成"], index=0)
     similarity_threshold = st.slider("疑似重复阈值", 0.20, 0.80, 0.45, 0.01)
     ngram_size = st.selectbox("n-gram 粒度", [2, 3, 4, 5], index=1)
@@ -37,6 +105,12 @@ with st.sidebar:
     raw_cache_dir = st.text_input("LLM 缓存目录（相对项目根或绝对路径）", value="outputs/llm_cache")
     enable_semantic = st.toggle("启用语义相似度检测", value=True)
     semantic_threshold = st.slider("语义相似度阈值", 0.30, 0.99, 0.78, 0.01)
+    st.divider()
+    st.subheader("POC 0.3-B 定向重写")
+    rewrite_trigger_mode = st.radio("重写触发模式", ["严格", "宽松"], index=0, horizontal=True)
+    enable_directed_rewrite = st.toggle("启用定向重写", value=True)
+    max_rewrite_attempts = st.number_input("最大重写次数", min_value=0, max_value=2, value=1, step=1)
+    show_rewrite_diff = st.toggle("展示重写前后对比", value=True)
     use_sample = st.toggle("使用示例数据", value=False)
     if generation_mode == "大模型生成":
         load_dotenv(BASE_DIR / ".env", override=True)
@@ -97,11 +171,15 @@ if run_clicked or ("result_df" not in st.session_state and use_sample):
             enable_semantic=enable_semantic,
             semantic_threshold=float(semantic_threshold),
             perf_out=perf_out,
+            enable_directed_rewrite=enable_directed_rewrite,
+            max_rewrite_attempts=int(max_rewrite_attempts),
+            rewrite_trigger_mode=rewrite_trigger_mode,
         )
         output_path = save_result_csv(result_df, BASE_DIR / "outputs")
         st.session_state["result_df"] = result_df
         st.session_state["output_path"] = str(output_path)
         st.session_state["generation_mode"] = generation_mode
+        st.session_state["show_rewrite_diff"] = show_rewrite_diff
         st.session_state["last_perf"] = perf_out
 
 
@@ -111,124 +189,210 @@ if "result_df" not in st.session_state:
 
 result_df = st.session_state["result_df"]
 metrics = calculate_metrics(result_df)
-
-st.subheader("重复率指标")
-col1, col2, col3, col4, col5, col6, col7 = st.columns(7)
-col1.metric("生成条数", metrics["total"])
-col2.metric("疑似重复数", metrics["suspected_count"])
-col3.metric("疑似重复率", f"{metrics['duplicate_rate']:.1%}")
-col4.metric("最大 n-gram 相似度", f"{metrics['max_similarity']:.2f}")
-col5.metric("POC 评分", metrics["poc_score"])
-col6.metric("语义疑似重复数", metrics.get("semantic_suspected_count", 0))
-col7.metric("最大语义相似度", f"{metrics.get('max_semantic_similarity', 0.0):.2f}")
-
-st.subheader("性能验收（POC 0.3-A）")
 perf = st.session_state.get("last_perf")
-if perf:
-    sla_seconds = 30.0
-    p1, p2, p3, p4, p5, p6 = st.columns(6)
-    p1.metric("总处理条数", perf.get("processed_rows", 0))
-    p2.metric("总耗时（秒）", f"{perf.get('elapsed_seconds', 0.0):.2f}")
-    p3.metric("平均单条耗时（秒）", f"{perf.get('avg_seconds_per_row', 0.0):.3f}")
-    p4.metric("LLM 实际调用次数", perf.get("llm_api_calls", 0))
-    p5.metric("缓存命中次数", perf.get("llm_cache_hits", 0))
-    p6.metric("并发数", perf.get("max_workers_used", 0))
-    if float(perf.get("elapsed_seconds", 0.0)) > sla_seconds:
-        st.warning("超过 30 秒目标，建议提高并发、开启缓存或使用更快模型。")
-else:
-    st.caption("请点击「生成文案并检测重复」后，将显示本轮总耗时与 LLM 调用统计。")
+tech_mode = display_mode == "技术验证模式"
 
-if "标题类型" in result_df.columns and title_type_max_share(result_df) > 0.4:
+if tech_mode:
+    st.subheader("重复率指标")
+    col1, col2, col3, col4, col5, col6, col7 = st.columns(7)
+    col1.metric("生成条数", metrics["total"])
+    col2.metric("疑似重复数", metrics["suspected_count"])
+    col3.metric("疑似重复率", f"{metrics['duplicate_rate']:.1%}")
+    col4.metric("最大 n-gram 相似度", f"{metrics['max_similarity']:.2f}")
+    col5.metric("POC 评分", metrics["poc_score"])
+    col6.metric("语义疑似重复数", metrics.get("semantic_suspected_count", 0))
+    col7.metric("最大语义相似度", f"{metrics.get('max_semantic_similarity', 0.0):.2f}")
+else:
+    st.subheader("核心指标")
+    total, final_ok, rate, suspected, auto_rw, elapsed = _business_core_counts(result_df, perf)
+    b1, b2, b3, b4, b5, b6 = st.columns(6)
+    b1.metric("生成条数", total)
+    b2.metric("最终通过条数", final_ok)
+    b3.metric("最终通过率", f"{rate:.1%}")
+    b4.metric("疑似重复数", suspected)
+    b5.metric("自动重写数", auto_rw)
+    b6.metric("总耗时（秒）", f"{elapsed:.2f}")
+
+if tech_mode:
+    st.subheader("性能验收（POC 0.3-A / 0.3-B）")
+    if perf:
+        sla_seconds = 30.0
+        r1, r2, r3, r4, r5 = st.columns(5)
+        r1.metric("总处理条数", perf.get("processed_rows", 0))
+        r2.metric("初次生成耗时（秒）", f"{perf.get('initial_elapsed_seconds', perf.get('elapsed_seconds', 0.0)):.2f}")
+        r3.metric("重写耗时（秒）", f"{perf.get('rewrite_elapsed_seconds', 0.0):.2f}")
+        r4.metric("总耗时（秒）", f"{perf.get('elapsed_seconds', 0.0):.2f}")
+        r5.metric("重写条数", perf.get("rewrite_row_count", 0))
+        r6, r7, r8, r9, r10 = st.columns(5)
+        r6.metric("重写触发率", f"{float(perf.get('rewrite_trigger_rate', 0.0)):.1%}")
+        r7.metric("初次生成 LLM 调用", perf.get("llm_gen_api_calls", 0))
+        r8.metric("重写 LLM 调用", perf.get("llm_rewrite_api_calls", 0))
+        r9.metric("总 LLM 调用", perf.get("llm_api_calls", 0))
+        r10.metric("生成缓存命中", perf.get("llm_gen_cache_hits", 0))
+        r11, r12, r13, r14, r15 = st.columns(5)
+        r11.metric("重写缓存命中", perf.get("llm_rewrite_cache_hits", 0))
+        r12.metric("缓存命中合计", perf.get("llm_cache_hits", 0))
+        r13.metric("平均单条耗时（秒）", f"{perf.get('avg_seconds_per_row', 0.0):.3f}")
+        r14.metric("生成并发数", perf.get("max_workers_used", 0))
+        r15.metric("重写并发数", perf.get("rewrite_max_workers_used", 0))
+        r16, r17 = st.columns(2)
+        r16.metric("标题类型种数", perf.get("title_type_distinct_count", ""))
+        r17.metric("标题类型最大占比", f"{float(perf.get('title_type_max_share', 0.0)):.1%}")
+        if float(perf.get("elapsed_seconds", 0.0)) > sla_seconds:
+            st.warning("超过 30 秒目标，建议提高并发、开启缓存或使用更快模型。")
+        rw_n = int(perf.get("rewrite_row_count", 0) or 0)
+        rw_rate = float(perf.get("rewrite_trigger_rate", 0.0) or 0.0)
+        if rw_n > 10:
+            st.warning("重写触发过多（>10 条），建议提高 n-gram/语义阈值或确认已使用「严格」模式。")
+        if rw_rate > 0.3:
+            st.warning(f"重写触发率较高（{rw_rate:.1%}），建议提高阈值或切换「严格」模式。")
+    else:
+        st.caption("请点击「生成文案并检测重复」后，将显示本轮总耗时与 LLM 调用统计。")
+
+if tech_mode and "标题类型" in result_df.columns and title_type_max_share(result_df) > 0.4:
     st.warning("标题类型分布过于集中，建议检查批次或调高模型随机性。")
 
-tabs = st.tabs(["生成结果", "结构化卖点", "路线分布", "下载"])
+if tech_mode and st.session_state.get("show_rewrite_diff") and "是否触发重写" in result_df.columns:
+    rw_df = result_df[result_df["是否触发重写"].astype(str).eq("是")]
+    if not rw_df.empty:
+        with st.expander("重写前后对比（仅触发重写的行）", expanded=False):
+            for _, rr in rw_df.iterrows():
+                st.markdown(f"**原始行号 {rr.get('原始行号', '')}** · {rr.get('重写原因', '')}")
+                c1, c2 = st.columns(2)
+                with c1:
+                    st.caption("重写前")
+                    st.write(rr.get("重写前标题", ""))
+                    st.write(rr.get("重写前正文", ""))
+                with c2:
+                    st.caption("重写后")
+                    st.write(rr.get("重写后标题", "") or rr.get("生成标题", ""))
+                    st.write(rr.get("重写后正文", "") or rr.get("生成正文", ""))
+                st.divider()
+
+if tech_mode:
+    tabs = st.tabs(["生成结果", "结构化卖点", "路线分布", "下载"])
+else:
+    tabs = st.tabs(["业务结果", "去重与重写说明", "下载"])
 
 with tabs[0]:
-    display_cols = [
-        "原始行号",
-        "生成模式",
-        "城市分类",
-        "导购姓名",
-        "DA工号",
-        "城市",
-        "款号",
-        "人设ID",
-        "风格",
-        "卖点路线",
-        "场景变量",
-        "文案结构变量",
-        "语气变量",
-        "模型组合ID",
-        "是否 LLM 生成成功",
-        "是否命中缓存",
-        "LLM 错误信息",
-        "标题类型",
-        "标题是否重复",
-        "标题句式是否相似",
-        "内容角度",
-        "使用主卖点",
-        "使用辅卖点",
-        "小红书质量理由",
-        "人设使用说明",
-        "生成标题",
-        "生成正文",
-        "正文字数",
-        "是否内容偏短",
-        "是否卖点弱",
-        "是否缺少场景",
-        "是否缺少搭配建议",
-        "是否出现禁用词",
-        "是否泄露内部信息",
-        "是否人设植入生硬",
-        "最大相似度",
-        "最相似行号",
-        "最大语义相似度",
-        "语义最相似行号",
-        "最相似文本摘要",
-        "语义超阈",
-        "是否疑似重复",
-        "重复原因",
-        "重复风险",
-        "处理建议",
-    ]
-    existing_cols = [col for col in display_cols if col in result_df.columns]
-    st.dataframe(result_df[existing_cols], width="stretch", height=420)
+    if tech_mode:
+        display_cols = [
+            "原始行号",
+            "生成模式",
+            "城市分类",
+            "导购姓名",
+            "DA工号",
+            "城市",
+            "款号",
+            "人设ID",
+            "风格",
+            "卖点路线",
+            "场景变量",
+            "文案结构变量",
+            "语气变量",
+            "模型组合ID",
+            "是否 LLM 生成成功",
+            "是否命中缓存",
+            "LLM 错误信息",
+            "标题类型",
+            "标题是否重复",
+            "标题句式是否相似",
+            "内容角度",
+            "使用主卖点",
+            "使用辅卖点",
+            "小红书质量理由",
+            "人设使用说明",
+            "生成标题",
+            "生成正文",
+            "正文字数",
+            "是否内容偏短",
+            "是否卖点弱",
+            "是否缺少场景",
+            "是否缺少搭配建议",
+            "是否出现禁用词",
+            "是否泄露内部信息",
+            "是否人设植入生硬",
+            "最大相似度",
+            "最相似行号",
+            "最大语义相似度",
+            "语义最相似行号",
+            "最相似文本摘要",
+            "语义超阈",
+            "是否疑似重复",
+            "重复原因",
+            "重复风险",
+            "处理建议",
+            "建议优化说明",
+            "标题本地优化",
+            "是否触发重写",
+            "重写原因",
+            "重写次数",
+            "重写前标题",
+            "重写前正文",
+            "重写后标题",
+            "重写后正文",
+            "重写后最大 n-gram 相似度",
+            "重写后最大语义相似度",
+            "最终是否通过",
+        ]
+        existing_cols = [col for col in display_cols if col in result_df.columns]
+        st.dataframe(result_df[existing_cols], width="stretch", height=420)
+    else:
+        st.dataframe(_business_summary_table(result_df), width="stretch", height=420)
 
-with tabs[1]:
-    detail_cols = [
-        "原始行号",
-        "款号",
-        "必买理由",
-        "卖点摘要",
-        "主卖点名称",
-        "主卖点类型",
-        "主卖点用户价值",
-        "辅卖点名称",
-        "结构化卖点JSON",
-    ]
-    st.dataframe(result_df[[col for col in detail_cols if col in result_df.columns]], width="stretch", height=420)
+if tech_mode:
+    with tabs[1]:
+        detail_cols = [
+            "原始行号",
+            "款号",
+            "必买理由",
+            "卖点摘要",
+            "主卖点名称",
+            "主卖点类型",
+            "主卖点用户价值",
+            "辅卖点名称",
+            "结构化卖点JSON",
+        ]
+        st.dataframe(result_df[[col for col in detail_cols if col in result_df.columns]], width="stretch", height=420)
 
-with tabs[2]:
-    route_df = pd.DataFrame(
-        [{"卖点路线": k, "数量": v} for k, v in metrics.get("route_distribution", {}).items()]
-    )
-    model_df = pd.DataFrame(
-        [{"模型组合": k, "数量": v} for k, v in metrics.get("model_distribution", {}).items()]
-    )
-    left, right = st.columns(2)
-    with left:
-        st.write("卖点路线分布")
-        st.bar_chart(route_df, x="卖点路线", y="数量")
-    with right:
-        st.write("模型组合分布")
-        st.bar_chart(model_df, x="模型组合", y="数量")
+    with tabs[2]:
+        route_df = pd.DataFrame(
+            [{"卖点路线": k, "数量": v} for k, v in metrics.get("route_distribution", {}).items()]
+        )
+        model_df = pd.DataFrame(
+            [{"模型组合": k, "数量": v} for k, v in metrics.get("model_distribution", {}).items()]
+        )
+        left, right = st.columns(2)
+        with left:
+            st.write("卖点路线分布")
+            st.bar_chart(route_df, x="卖点路线", y="数量")
+        with right:
+            st.write("模型组合分布")
+            st.bar_chart(model_df, x="模型组合", y="数量")
 
-with tabs[3]:
-    st.write(f"已保存结果：`{st.session_state.get('output_path', '')}`")
-    st.download_button(
-        "下载 CSV 结果",
-        data=to_csv_bytes(result_df),
-        file_name="xhs_copy_dedup_result.csv",
-        mime="text/csv",
-        width="stretch",
-    )
+    with tabs[3]:
+        st.write(f"已保存结果：`{st.session_state.get('output_path', '')}`")
+        st.download_button(
+            "下载 CSV 结果",
+            data=to_csv_bytes(result_df),
+            file_name="xhs_copy_dedup_result.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+else:
+    with tabs[1]:
+        ex = _rewrite_explain_table(result_df)
+        if ex.empty:
+            st.info("当前结果中暂无可展示的去重与重写说明列。")
+        else:
+            st.dataframe(ex, width="stretch", height=420)
+
+    with tabs[2]:
+        st.write(f"已保存结果：`{st.session_state.get('output_path', '')}`")
+        st.download_button(
+            "下载 CSV 结果",
+            data=to_csv_bytes(result_df),
+            file_name="xhs_copy_dedup_result.csv",
+            mime="text/csv",
+            width="stretch",
+        )

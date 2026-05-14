@@ -159,8 +159,11 @@ def distinct_title_types_count(df: pd.DataFrame, col: str = "标题类型") -> i
 
 
 def append_title_diversity_audit(df: pd.DataFrame, title_col: str = "生成标题", type_col: str = "标题类型") -> pd.DataFrame:
-    """批内：完全相同标题、开头 6 字相同（跨行）。"""
+    """批内：完全相同标题、开头 6 字相同（跨行）。可安全重复调用。"""
     out = df.copy()
+    for c in ("标题是否重复", "标题句式是否相似"):
+        if c in out.columns:
+            out = out.drop(columns=[c])
     titles = out[title_col].fillna("").astype(str).tolist() if title_col in out.columns else [""] * len(out)
     dup_exact = []
     dup_prefix = []

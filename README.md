@@ -1,4 +1,4 @@
-# 小红书 AI 文案去重 POC
+# 小红书 AI 文案-POC
 
 Streamlit 应用：结构化卖点、模板或 OpenAI 兼容接口大模型生成文案、**n-gram 字面相似度 + TF-IDF 语义相似度** 与重复风险提示。
 

@@ -20,6 +20,12 @@ from src.title_diversity import (
     distinct_title_types_count,
     title_type_max_share,
 )
+from src.rewrite_pipeline import (
+    apply_directed_rewrites,
+    build_suggest_optimization_notes,
+    ensure_rewrite_columns,
+    finalize_pass_series,
+)
 
 
 def _resolve_cache_dir(llm_cache_dir: str | Path | None) -> Path | None:
@@ -105,13 +111,40 @@ def _finalize_perf_out(
     processed_rows: int,
     max_workers_used: int,
     llm_perf: LLMPerfCounters | None,
+    initial_elapsed: float | None = None,
+    rewrite_elapsed: float | None = None,
+    rewrite_row_count: int | None = None,
+    rewrite_trigger_rate: float | None = None,
+    rewrite_max_workers_used: int | None = None,
 ) -> None:
     perf_out["elapsed_seconds"] = round(float(elapsed), 3)
+    if initial_elapsed is not None:
+        perf_out["initial_elapsed_seconds"] = round(float(initial_elapsed), 3)
+    if rewrite_elapsed is not None:
+        perf_out["rewrite_elapsed_seconds"] = round(float(rewrite_elapsed), 3)
+    if rewrite_row_count is not None:
+        perf_out["rewrite_row_count"] = int(rewrite_row_count)
+    if rewrite_trigger_rate is not None:
+        perf_out["rewrite_trigger_rate"] = round(float(rewrite_trigger_rate), 4)
+    if rewrite_max_workers_used is not None:
+        perf_out["rewrite_max_workers_used"] = int(rewrite_max_workers_used)
     perf_out["processed_rows"] = int(processed_rows)
     perf_out["avg_seconds_per_row"] = round(float(elapsed) / processed_rows, 3) if processed_rows else 0.0
     perf_out["max_workers_used"] = int(max_workers_used)
-    perf_out["llm_api_calls"] = int(llm_perf.llm_api_calls) if llm_perf is not None else 0
-    perf_out["llm_cache_hits"] = int(llm_perf.llm_cache_hits) if llm_perf is not None else 0
+    if llm_perf is not None:
+        perf_out["llm_gen_api_calls"] = int(llm_perf.llm_gen_api_calls)
+        perf_out["llm_rewrite_api_calls"] = int(llm_perf.llm_rewrite_api_calls)
+        perf_out["llm_api_calls"] = int(llm_perf.llm_api_calls)
+        perf_out["llm_gen_cache_hits"] = int(llm_perf.llm_gen_cache_hits)
+        perf_out["llm_rewrite_cache_hits"] = int(llm_perf.llm_rewrite_cache_hits)
+        perf_out["llm_cache_hits"] = int(llm_perf.llm_cache_hits)
+    else:
+        perf_out["llm_gen_api_calls"] = 0
+        perf_out["llm_rewrite_api_calls"] = 0
+        perf_out["llm_api_calls"] = 0
+        perf_out["llm_gen_cache_hits"] = 0
+        perf_out["llm_rewrite_cache_hits"] = 0
+        perf_out["llm_cache_hits"] = 0
 
 
 def process_dataframe(
@@ -128,6 +161,9 @@ def process_dataframe(
     enable_semantic: bool = True,
     semantic_threshold: float = 0.78,
     perf_out: dict[str, Any] | None = None,
+    enable_directed_rewrite: bool = True,
+    max_rewrite_attempts: int = 1,
+    rewrite_trigger_mode: str = "严格",
 ) -> pd.DataFrame:
     t0 = time.perf_counter()
     work_df = df if max_rows <= 0 else df.head(int(max_rows))
@@ -139,7 +175,7 @@ def process_dataframe(
     if not llm_mode:
         workers = 1
 
-    llm_perf: LLMPerfCounters | None = LLMPerfCounters() if (llm_mode and perf_out is not None) else None
+    llm_perf: LLMPerfCounters | None = LLMPerfCounters() if perf_out is not None else None
 
     cache_path = _resolve_cache_dir(llm_cache_dir)
 
@@ -195,7 +231,18 @@ def process_dataframe(
 
     if result_df.empty:
         if perf_out is not None:
-            _finalize_perf_out(perf_out, elapsed=elapsed, processed_rows=n_tasks, max_workers_used=workers, llm_perf=llm_perf)
+            _finalize_perf_out(
+                perf_out,
+                elapsed=elapsed,
+                processed_rows=n_tasks,
+                max_workers_used=workers,
+                llm_perf=llm_perf,
+                initial_elapsed=elapsed,
+                rewrite_elapsed=0.0,
+                rewrite_row_count=0,
+                rewrite_trigger_rate=0.0,
+                rewrite_max_workers_used=0,
+            )
         return result_df
 
     out = append_dedup_columns(
@@ -206,11 +253,50 @@ def process_dataframe(
         semantic_threshold=semantic_threshold,
     )
     out = append_title_diversity_audit(out)
+    elapsed_initial = time.perf_counter() - t0
+
+    rewrite_elapsed = 0.0
+    rewrite_row_count = 0
+    rw_stats: dict[str, Any] = {"rewrite_workers_used": 0}
+    rw_attempts = max(0, min(2, int(max_rewrite_attempts)))
+    rewrite_workers = max(1, min(5, int(max_workers)))
+    if enable_directed_rewrite and rw_attempts > 0 and not out.empty:
+        t_rw = time.perf_counter()
+        out, rewrite_row_count, rw_stats = apply_directed_rewrites(
+            out,
+            ngram_threshold=similarity_threshold,
+            ngram_size=ngram_size,
+            enable_semantic=enable_semantic,
+            semantic_threshold=semantic_threshold,
+            max_rewrite_attempts=rw_attempts,
+            llm_use_cache=llm_use_cache,
+            llm_cache_dir=cache_path,
+            llm_perf=llm_perf,
+            rewrite_trigger_mode=rewrite_trigger_mode,
+            rewrite_max_workers=rewrite_workers,
+        )
+        rewrite_elapsed = time.perf_counter() - t_rw
+    else:
+        out = ensure_rewrite_columns(out)
+        out["建议优化说明"] = out.apply(build_suggest_optimization_notes, axis=1)
+        out["最终是否通过"] = finalize_pass_series(out)
     elapsed = time.perf_counter() - t0
     if perf_out is not None:
         perf_out["title_type_max_share"] = round(title_type_max_share(out), 4)
         perf_out["title_type_distinct_count"] = distinct_title_types_count(out)
-        _finalize_perf_out(perf_out, elapsed=elapsed, processed_rows=n_tasks, max_workers_used=workers, llm_perf=llm_perf)
+        rw_rate = (rewrite_row_count / n_tasks) if n_tasks else 0.0
+        _finalize_perf_out(
+            perf_out,
+            elapsed=elapsed,
+            processed_rows=n_tasks,
+            max_workers_used=workers,
+            llm_perf=llm_perf,
+            initial_elapsed=elapsed_initial,
+            rewrite_elapsed=rewrite_elapsed,
+            rewrite_row_count=rewrite_row_count,
+            rewrite_trigger_rate=rw_rate,
+            rewrite_max_workers_used=int(rw_stats.get("rewrite_workers_used", 0)),
+        )
     return out
 
 

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ from dotenv import load_dotenv
 from src.llm_cache import cache_key, read_cached_raw, write_cached_raw
 from src.llm_perf import LLMPerfCounters
 from src.persona import Persona
-from src.route_planner import RoutePlan
+from src.route_planner import RewriteRouteAssignment, RoutePlan
 from src.title_diversity import TITLE_TYPES_ALL, examples_for_title_type, pick_template_title
 
 
@@ -633,6 +634,7 @@ def _generated_copy_from_llm_raw(
     *,
     cache_hit: bool,
     canonical_title_type: str | None = None,
+    body_max_len: int = 300,
 ) -> GeneratedCopy:
     primary = _point(points, plan.primary_point_index)
     secondary = _point(points, plan.secondary_point_index)
@@ -643,7 +645,7 @@ def _generated_copy_from_llm_raw(
     raw_title = str(data.get("title", ""))
     raw_body = str(data.get("body", ""))
     title = _limit(sanitize_output_text(raw_title, row, persona), 26)
-    body = _limit(sanitize_output_text(raw_body, row, persona), 300)
+    body = _limit(sanitize_output_text(raw_body, row, persona), body_max_len)
     if not title or not body:
         raise ValueError("模型 JSON 缺少 title 或 body。")
 
@@ -692,6 +694,230 @@ def _generated_copy_from_llm_raw(
         cache_hit=cache_hit,
         **quality,
     )
+
+
+def rewrite_cache_key(
+    model: str,
+    old_title: str,
+    old_body: str,
+    dup_reason: str,
+    new_title_type: str,
+    scene: str,
+    structure: str,
+    tone: str,
+) -> str:
+    payload = json.dumps(
+        {
+            "kind": "rewrite_v1",
+            "model": model,
+            "old_title": old_title,
+            "old_body": old_body,
+            "dup_reason": dup_reason,
+            "new_title_type": new_title_type,
+            "scene": scene,
+            "structure": structure,
+            "tone": tone,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def build_rewrite_llm_prompt(
+    row: dict[str, Any],
+    persona: Persona,
+    points: list[dict[str, str]],
+    plan: RoutePlan,
+    *,
+    old_title: str,
+    old_body: str,
+    trigger_reason: str,
+    assignment: RewriteRouteAssignment,
+) -> str:
+    primary = _point(points, plan.primary_point_index)
+    secondary = _point(points, plan.secondary_point_index)
+    type_examples = examples_for_title_type(assignment.title_type)
+    payload = {
+        "任务": "定向重写：与其它稿过于接近或质量不达标，在保留商品事实前提下整体换表达。",
+        "触发原因": trigger_reason,
+        "原稿禁止照搬": {"原标题": old_title, "原正文": old_body},
+        "新标题类型": assignment.title_type,
+        "新标题表达提示": assignment.title_expression_hint or "按新类型语气换句式和切入角。",
+        "路线改写策略说明": assignment.rewrite_reason,
+        "导购固定人设": _format_persona(persona),
+        "城市": row.get("城市", ""),
+        "必买理由结构化结果": points,
+        "本次主卖点": primary,
+        "辅助卖点": secondary,
+        "新场景变量": plan.scene,
+        "新文案结构变量": plan.structure,
+        "新语气变量": plan.tone,
+        "新卖点路线": f"{plan.route_id}-{plan.route_name}",
+        "该类型参考句式": type_examples,
+        "禁写规则": FORBIDDEN_TERMS,
+    }
+    return (
+        "你是小红书服饰种草编辑，正在进行「定向重写」。请严格使用下方 JSON 中的【新】变量组合，"
+        "不得回到原标题/原正文的句子结构与顺序。\n\n"
+        "硬规则：\n"
+        f"1. 本次标题类型必须为：{assignment.title_type}（JSON 字段 title_type 必须与之完全一致）。\n"
+        "2. 标题长度 14～26 字；正文长度 120～180 字（信息密度优先，避免空洞堆砌）。\n"
+        "3. 只写结构化卖点里已有的信息，禁止虚构材质、功能、奖项或效果承诺。\n"
+        "4. 标题与正文禁止出现：款号、SKU、DA 工号、导购姓名、门店编号、价格、库存、联系方式。\n"
+        "5. 禁止劣质标题与电商腔：试穿后发现综合卖点、必入爆款、闭眼冲、神仙单品、高级舒适百搭时尚单品等。\n"
+        "6. 正文须含：至少 1 个生活场景、1 个上身感受、1 条搭配建议；语气贴合「新语气变量」。\n"
+        "7. 不得复用原稿标题句式；正文不得大段复用原稿连续短语（请换切入顺序与具体措辞）。\n\n"
+        "只输出合法 JSON，格式：\n"
+        "{"
+        '"title":"",'
+        '"body":"",'
+        '"content_angle":"",'
+        f'"title_type":"{assignment.title_type}",'
+        '"used_selling_points":["主卖点名","辅卖点名"],'
+        '"persona_usage":"",'
+        '"xhs_quality_reason":""'
+        "}\n\n"
+        f"结构化指令：\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
+    )
+
+
+def rewrite_copy_llm(
+    row: dict[str, Any],
+    persona: Persona,
+    points: list[dict[str, str]],
+    plan: RoutePlan,
+    *,
+    old_title: str,
+    old_body: str,
+    trigger_reason: str,
+    assignment: RewriteRouteAssignment,
+    use_cache: bool = True,
+    cache_dir: Path | None = None,
+    llm_perf: LLMPerfCounters | None = None,
+) -> GeneratedCopy:
+    prompt = build_rewrite_llm_prompt(
+        row,
+        persona,
+        points,
+        plan,
+        old_title=old_title,
+        old_body=old_body,
+        trigger_reason=trigger_reason,
+        assignment=assignment,
+    )
+    try:
+        config = _load_llm_config()
+        api_key = str(config["api_key"] or "")
+        model = str(config["model"] or "")
+        if not api_key or not model:
+            raise ValueError("未配置 LLM_API_KEY 或 LLM_MODEL，无法定向重写。")
+
+        rw_dir = (cache_dir or _default_llm_cache_dir()) / "rewrite"
+        rw_dir.mkdir(parents=True, exist_ok=True)
+        key = rewrite_cache_key(
+            model,
+            old_title,
+            old_body,
+            trigger_reason,
+            assignment.title_type,
+            plan.scene,
+            plan.structure,
+            plan.tone,
+        )
+
+        if use_cache and model:
+            cached = read_cached_raw(rw_dir, key)
+            if cached is not None:
+                try:
+                    out = _generated_copy_from_llm_raw(
+                        row,
+                        persona,
+                        points,
+                        plan,
+                        prompt,
+                        cached,
+                        cache_hit=True,
+                        canonical_title_type=assignment.title_type,
+                        body_max_len=180,
+                    )
+                    if llm_perf is not None:
+                        llm_perf.record_rewrite_cache_hit()
+                    return replace(out, generator="llm-rewrite", llm_prompt=prompt)
+                except Exception:
+                    pass
+
+        from openai import OpenAI
+
+        client_kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "timeout": config["timeout"],
+        }
+        if config["base_url"]:
+            client_kwargs["base_url"] = config["base_url"]
+
+        client = OpenAI(**client_kwargs)
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "你只输出合法 JSON，禁止输出 Markdown 或额外解释。",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.8,
+            )
+        except Exception:
+            if llm_perf is not None:
+                llm_perf.record_rewrite_api_call()
+            raise
+        else:
+            if llm_perf is not None:
+                llm_perf.record_rewrite_api_call()
+        raw_content = response.choices[0].message.content or ""
+        out = _generated_copy_from_llm_raw(
+            row,
+            persona,
+            points,
+            plan,
+            prompt,
+            raw_content,
+            cache_hit=False,
+            canonical_title_type=assignment.title_type,
+            body_max_len=180,
+        )
+        if use_cache:
+            write_cached_raw(rw_dir, key, model, raw_content)
+        return replace(out, generator="llm-rewrite", llm_prompt=prompt)
+    except Exception as exc:  # noqa: BLE001
+        return GeneratedCopy(
+            title=old_title,
+            body=old_body,
+            llm_prompt=prompt,
+            generator="llm-rewrite-failed",
+            generation_mode="大模型生成",
+            llm_success=False,
+            llm_error=str(exc),
+            cache_hit=False,
+            title_type=assignment.title_type,
+            used_primary_point=_point_name(_point(points, plan.primary_point_index)),
+            used_secondary_point=_point_name(_point(points, plan.secondary_point_index)),
+            style_reason="",
+            content_angle="",
+            persona_usage="",
+            xhs_quality_reason="",
+            raw_llm_response="",
+            **evaluate_copy_quality(
+                old_title,
+                old_body,
+                row,
+                persona,
+                _point(points, plan.primary_point_index),
+                plan,
+            ),
+        )
 
 
 def generate_copy_llm(
@@ -745,7 +971,7 @@ def generate_copy_llm(
                         canonical_title_type=assigned,
                     )
                     if llm_perf is not None:
-                        llm_perf.record_cache_hit()
+                        llm_perf.record_gen_cache_hit()
                     return result
                 except Exception:
                     pass
@@ -779,11 +1005,11 @@ def generate_copy_llm(
             )
         except Exception:
             if llm_perf is not None:
-                llm_perf.record_api_call()
+                llm_perf.record_gen_api_call()
             raise
         else:
             if llm_perf is not None:
-                llm_perf.record_api_call()
+                llm_perf.record_gen_api_call()
         raw_content = response.choices[0].message.content or ""
         result = _generated_copy_from_llm_raw(
             row,

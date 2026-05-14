@@ -46,6 +46,7 @@ def main() -> None:
         enable_semantic=not args.no_semantic,
         semantic_threshold=0.78,
         perf_out=perf,
+        enable_directed_rewrite=False,
     )
 
     print("--- POC 0.3-A 性能（大模型 + 语义检测）---")
@@ -54,10 +55,14 @@ def main() -> None:
         "elapsed_seconds",
         "avg_seconds_per_row",
         "llm_api_calls",
+        "llm_gen_api_calls",
+        "llm_rewrite_api_calls",
         "llm_cache_hits",
+        "llm_gen_cache_hits",
+        "llm_rewrite_cache_hits",
         "max_workers_used",
     ):
-        print(f"{k}: {perf.get(k)}")
+        print(f"{k}: {perf.get(k, '—')}")
     if float(perf.get("elapsed_seconds", 0.0)) > 30.0:
         print("提示：总耗时超过 30 秒目标，可提高 --workers、开启缓存或换更快模型。")
 
