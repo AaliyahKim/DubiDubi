@@ -5,12 +5,13 @@ from dataclasses import dataclass
 
 import pandas as pd
 
+from src.semantic_dedup import evaluate_semantic_similarity
+
 
 @dataclass(frozen=True)
 class DedupResult:
     max_similarity: float
     most_similar_row: int | None
-    suspected_duplicate: bool
     risk_level: str
     suggestion: str
 
@@ -18,7 +19,6 @@ class DedupResult:
         return {
             "最大相似度": round(self.max_similarity, 4),
             "最相似行号": self.most_similar_row or "",
-            "是否疑似重复": "是" if self.suspected_duplicate else "否",
             "重复风险": self.risk_level,
             "处理建议": self.suggestion,
         }
@@ -58,6 +58,7 @@ def build_suggestion(similarity: float, threshold: float) -> tuple[str, str]:
 
 
 def evaluate_texts(texts: list[str], threshold: float = 0.45, n: int = 3) -> list[DedupResult]:
+    """仅 n-gram 批内两两比较；疑似重复由 append_dedup_columns 综合判定。"""
     results: list[DedupResult] = []
     for index, text in enumerate(texts):
         max_similarity = 0.0
@@ -75,7 +76,6 @@ def evaluate_texts(texts: list[str], threshold: float = 0.45, n: int = 3) -> lis
             DedupResult(
                 max_similarity=max_similarity,
                 most_similar_row=most_similar_row,
-                suspected_duplicate=max_similarity >= threshold,
                 risk_level=risk_level,
                 suggestion=suggestion,
             )
@@ -83,15 +83,100 @@ def evaluate_texts(texts: list[str], threshold: float = 0.45, n: int = 3) -> lis
     return results
 
 
+def _normalize_title_key(title: object) -> str:
+    return re.sub(r"\s+", "", str(title or "").strip().lower())
+
+
+def _title_exact_duplicate(titles: list[str], index: int) -> bool:
+    key = _normalize_title_key(titles[index])
+    if not key:
+        return False
+    for j, other in enumerate(titles):
+        if j == index:
+            continue
+        if _normalize_title_key(other) == key:
+            return True
+    return False
+
+
+def _merge_duplicate_verdict(
+    *,
+    title_dup: bool,
+    ngram_sim: float,
+    ngram_threshold: float,
+    semantic_sim: float,
+    semantic_threshold: float,
+    semantic_enabled: bool,
+) -> tuple[bool, str]:
+    ngram_hit = ngram_sim >= ngram_threshold
+    semantic_hit = semantic_enabled and (semantic_sim >= semantic_threshold)
+    suspected = title_dup or ngram_hit or semantic_hit
+    parts: list[str] = []
+    if title_dup:
+        parts.append("标题完全重复")
+    if ngram_hit:
+        parts.append("n-gram相似")
+    if semantic_hit:
+        parts.append("语义相似")
+    reason = "；".join(parts) if parts else "无"
+    return suspected, reason
+
+
 def append_dedup_columns(
     df: pd.DataFrame,
     title_col: str = "生成标题",
     body_col: str = "生成正文",
-    threshold: float = 0.45,
+    ngram_threshold: float = 0.45,
     n: int = 3,
+    *,
+    enable_semantic: bool = True,
+    semantic_threshold: float = 0.78,
 ) -> pd.DataFrame:
     result = df.copy()
     texts = (result[title_col].fillna("") + "\n" + result[body_col].fillna("")).tolist()
-    dedup_results = [item.to_dict() for item in evaluate_texts(texts, threshold=threshold, n=n)]
-    dedup_df = pd.DataFrame(dedup_results)
-    return pd.concat([result.reset_index(drop=True), dedup_df.reset_index(drop=True)], axis=1)
+    titles = result[title_col].fillna("").astype(str).tolist()
+
+    ngram_rows = [item.to_dict() for item in evaluate_texts(texts, threshold=ngram_threshold, n=n)]
+    ngram_df = pd.DataFrame(ngram_rows)
+
+    if enable_semantic:
+        sem_rows = evaluate_semantic_similarity(texts)
+        sem_df = pd.DataFrame(sem_rows)
+        sem_df["语义超阈"] = (sem_df["最大语义相似度"].astype(float) >= semantic_threshold).map({True: "是", False: "否"})
+    else:
+        sem_df = pd.DataFrame(
+            {
+                "最大语义相似度": [0.0] * len(texts),
+                "语义最相似行号": [""] * len(texts),
+                "最相似文本摘要": [""] * len(texts),
+                "语义超阈": ["不适用"] * len(texts),
+            }
+        )
+
+    merged = pd.concat([result.reset_index(drop=True), ngram_df.reset_index(drop=True), sem_df.reset_index(drop=True)], axis=1)
+
+    suspected_list: list[str] = []
+    reason_list: list[str] = []
+    for i in range(len(merged)):
+        title_dup = _title_exact_duplicate(titles, i)
+        n_sim = float(merged.loc[i, "最大相似度"])
+        s_sim = float(merged.loc[i, "最大语义相似度"])
+        suspected, reason = _merge_duplicate_verdict(
+            title_dup=title_dup,
+            ngram_sim=n_sim,
+            ngram_threshold=ngram_threshold,
+            semantic_sim=s_sim,
+            semantic_threshold=semantic_threshold,
+            semantic_enabled=enable_semantic,
+        )
+        suspected_list.append("是" if suspected else "否")
+        reason_list.append(reason)
+
+        sug = str(merged.loc[i, "处理建议"])
+        if enable_semantic and suspected and (s_sim >= semantic_threshold) and not (n_sim >= ngram_threshold):
+            merged.loc[i, "处理建议"] = sug + "（语义与其他稿接近；定向重写见 POC 0.3-B。）"
+
+    merged["是否疑似重复"] = suspected_list
+    merged["重复原因"] = reason_list
+
+    return merged

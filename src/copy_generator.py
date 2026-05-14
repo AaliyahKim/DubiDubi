@@ -10,8 +10,10 @@ from typing import Any
 from dotenv import load_dotenv
 
 from src.llm_cache import cache_key, read_cached_raw, write_cached_raw
+from src.llm_perf import LLMPerfCounters
 from src.persona import Persona
 from src.route_planner import RoutePlan
+from src.title_diversity import TITLE_TYPES_ALL, examples_for_title_type, pick_template_title
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -64,7 +66,7 @@ SENSITIVE_FIELD_NAMES = [
     "内部账号 ID",
 ]
 
-TITLE_TYPES = ["场景切入型", "试穿反馈型", "反差型", "搭配建议型", "人群推荐型", "卖点直给型"]
+TITLE_TYPES = TITLE_TYPES_ALL
 
 SCENE_KEYWORDS = [
     "通勤",
@@ -264,9 +266,13 @@ def build_llm_prompt(
     persona: Persona,
     points: list[dict[str, str]],
     plan: RoutePlan,
+    *,
+    assigned_title_type: str,
+    title_diversity_hint: str = "",
 ) -> str:
     primary = _point(points, plan.primary_point_index)
     secondary = _point(points, plan.secondary_point_index)
+    type_examples = examples_for_title_type(assigned_title_type)
     payload = {
         "导购固定人设": _format_persona(persona),
         "城市": row.get("城市", ""),
@@ -278,23 +284,35 @@ def build_llm_prompt(
         "文案结构变量": plan.structure,
         "语气变量": plan.tone,
         "卖点路线": f"{plan.route_id}-{plan.route_name}",
-        "标题类型候选": TITLE_TYPES,
+        "本次指定标题类型": assigned_title_type,
+        "该类型参考句式": type_examples,
+        "全量标题类型仅作背景": TITLE_TYPES_ALL,
         "禁写规则": FORBIDDEN_TERMS,
+        "标题多样性提示": title_diversity_hint or "本批次多行生成，请保证标题句式彼此明显不同。",
     }
+    banned_titles = (
+        "试穿后发现综合卖点、这件商品很适合日常、高级舒适百搭时尚单品、必入爆款推荐、闭眼冲的神仙单品、"
+        "以及任何包含款号/SKU/DA 工号/导购姓名/门店编号的标题。"
+    )
     return (
         "你是资深小红书服饰种草内容编辑，不是电商详情页文案。"
         "请把商品卖点转译成真实试穿感、生活场景和搭配建议。\n\n"
         "核心目标：标题和正文要像真实小红书服饰分享，真实、克制、有网感、有信息密度，不能像品牌官方广告。\n\n"
+        "【标题强制规则】\n"
+        f"1. 本次标题类型必须为：{assigned_title_type}（请严格按该类型的语感和角度写标题，不要套其它类型的习惯句式）。\n"
+        "2. 必须按该类型生成标题；可参考「该类型参考句式」的语气，但不得原样抄袭示例整句，需结合本次卖点改写。\n"
+        "3. 同批次内请避免与「常规电商标题」雷同；不要所有标题都使用同一种万能公式（例如不要条条都是「数字+emoji+单品词」）。\n"
+        "4. 标题中不得出现款号、SKU、DA 工号、导购姓名、门店编号等内部字段。\n"
+        "5. 标题要像真实小红书用户分享，不像电商详情页主图标题。\n"
+        f"6. 标题长度控制在 14～26 字（汉字算一字）；JSON 字段 title_type 必须严格等于：{assigned_title_type}。\n"
+        "7. 禁止生成以下劣质或套路标题："
+        f"{banned_titles}\n\n"
+        f"{title_diversity_hint}\n\n"
         "导购人设使用规则：\n"
         "1. 导购人设只用于决定语气、关注点、试穿视角、尺码参考和搭配建议。\n"
         "2. 禁止在 title/body 中写导购姓名、DA 工号、导购 ID、门店编号、内部账号编号等内部管理字段。\n"
         "3. 城市、身材、常穿尺码、穿衣风格只能软植入，不能生硬罗列。\n"
         "4. 不要写“我身高 162cm，体重 48kg，穿 XS”这类句子；要写成“我这种小骨架穿也不会压个子”“上身不会很挑身材”。\n\n"
-        "标题要求：\n"
-        "1. 控制在 20 字以内，优先 12-20 字。\n"
-        "2. 轮换标题类型：场景切入型、试穿反馈型、反差型、搭配建议型、人群推荐型、卖点直给型。\n"
-        "3. 标题必须尽量符合公式：1 个轻量 emoji + 1 个数字 + 服饰关键词 + 情感/判断，例如“🧊1件空调房软T”“👕3个细节显干净”。\n"
-        "4. 避免“高级质感百搭上衣”“时尚舒适潮流单品”“必入爆款推荐”“闭眼冲的神仙 T 恤”。\n\n"
         "正文要求：\n"
         "1. 目标 120-180 字，最长不超过 300 字。\n"
         "2. 必须包含：1 个使用场景、1 个主卖点、1 个上身感受、1 个搭配建议、1 个适合人群或购买建议。\n"
@@ -306,10 +324,10 @@ def build_llm_prompt(
         "禁写规则：不得出现价格、库存、联系方式、微信、电话、全网最低、必买、闭眼入、绝绝子、YYDS、夸张承诺、导购姓名、DA 工号、门店编号、内部账号 ID。\n\n"
         "只能输出合法 JSON，不要输出 Markdown、解释、代码块或额外文字。输出格式必须是：\n"
         "{"
-        '"title":"18到20字小红书标题",'
+        '"title":"14到26字小红书标题",'
         '"body":"120到300字正文",'
         '"content_angle":"内容角度，例如通勤试穿/材质质感/版型包容/搭配建议",'
-        '"title_type":"标题类型",'
+        f'"title_type":"{assigned_title_type}",'
         '"used_selling_points":["主卖点","辅卖点"],'
         '"persona_usage":"说明人设如何影响语气，但不要出现姓名和工号",'
         '"xhs_quality_reason":"一句话说明为什么像小红书"'
@@ -475,14 +493,9 @@ def evaluate_copy_quality(
 
 
 def _default_title_type(plan: RoutePlan) -> str:
-    route_to_title_type = {
-        "A": "卖点直给型",
-        "B": "场景切入型",
-        "C": "试穿反馈型",
-        "D": "搭配建议型",
-        "E": "反差型",
-    }
-    return route_to_title_type.get(plan.route_id, "场景切入型")
+    route_bias = {"A": 3, "B": 0, "C": 1, "D": 5, "E": 2}
+    idx = route_bias.get(plan.route_id, 0)
+    return TITLE_TYPES_ALL[idx % len(TITLE_TYPES_ALL)]
 
 
 def _default_content_angle(plan: RoutePlan, primary: dict[str, str]) -> str:
@@ -506,6 +519,11 @@ def generate_copy_template(
     llm_success: bool | None = None,
     llm_error: str = "",
     cache_hit: bool | None = None,
+    *,
+    assigned_title_type: str | None = None,
+    title_diversity_hint: str = "",
+    batch_row_index: int = 0,
+    title_type_repeat_index: int = 1,
 ) -> GeneratedCopy:
     sku = str(row.get("款号", "")).strip() or "这件单品"
     city = str(row.get("城市", "")).strip() or persona.city or "日常"
@@ -515,13 +533,8 @@ def generate_copy_template(
     secondary_name = secondary["卖点名称"]
     persona_hint = "我这种小骨架穿也不会压个子" if "小个子" in persona.style or persona.size in {"XS/S", "XS", "S"} else "上身不会很挑身材"
 
-    title_templates = {
-        "A": f"{sku}的{primary_name}，很适合日常",
-        "B": f"{plan.scene}可以看这件{sku}",
-        "C": f"试穿后发现{primary_name}加分",
-        "D": f"{sku}这样搭，更显质感",
-        "E": f"被{primary_name}这个细节打动",
-    }
+    at = assigned_title_type or _default_title_type(plan)
+    row_key = f"{row.get('款号', '')}|{persona.guide_id}|{plan.route_id}|{primary_name}"
 
     route_bodies = {
         "A": (
@@ -551,8 +564,11 @@ def generate_copy_template(
         ),
     }
 
-    llm_prompt = build_llm_prompt(row, persona, points, plan)
-    title = _limit(sanitize_output_text(title_templates.get(plan.route_id, title_templates["A"]), row, persona), 20)
+    llm_prompt = build_llm_prompt(
+        row, persona, points, plan, assigned_title_type=at, title_diversity_hint=title_diversity_hint
+    )
+    title_pick = pick_template_title(at, row_key, primary_name, batch_row_index, title_type_repeat_index)
+    title = _limit(sanitize_output_text(title_pick, row, persona), 26)
     body = _limit(sanitize_output_text(route_bodies.get(plan.route_id, route_bodies["A"]), row, persona), 300)
     quality = evaluate_copy_quality(title, body, row, persona, primary, plan)
 
@@ -568,7 +584,7 @@ def generate_copy_template(
         used_secondary_point=secondary_name,
         style_reason=f"贴合{persona.style}与{persona.tone}",
         content_angle=_default_content_angle(plan, primary),
-        title_type=_default_title_type(plan),
+        title_type=at,
         persona_usage=f"以{persona.tone}表达，关注{persona.content_angle}",
         xhs_quality_reason="用试穿场景、上身感和搭配建议组织内容",
         cache_hit=cache_hit,
@@ -616,6 +632,7 @@ def _generated_copy_from_llm_raw(
     raw_content: str,
     *,
     cache_hit: bool,
+    canonical_title_type: str | None = None,
 ) -> GeneratedCopy:
     primary = _point(points, plan.primary_point_index)
     secondary = _point(points, plan.secondary_point_index)
@@ -625,7 +642,7 @@ def _generated_copy_from_llm_raw(
 
     raw_title = str(data.get("title", ""))
     raw_body = str(data.get("body", ""))
-    title = _limit(sanitize_output_text(raw_title, row, persona), 20)
+    title = _limit(sanitize_output_text(raw_title, row, persona), 26)
     body = _limit(sanitize_output_text(raw_body, row, persona), 300)
     if not title or not body:
         raise ValueError("模型 JSON 缺少 title 或 body。")
@@ -639,7 +656,8 @@ def _generated_copy_from_llm_raw(
         sanitize_output_text(str(data.get("content_angle", "")), row, persona),
         30,
     ) or _default_content_angle(plan, primary)
-    title_type = str(data.get("title_type", "")).strip() or _default_title_type(plan)
+    parsed_type = str(data.get("title_type", "")).strip() or _default_title_type(plan)
+    title_type = canonical_title_type if canonical_title_type else parsed_type
     xhs_quality_reason = _limit(
         sanitize_output_text(str(data.get("xhs_quality_reason", "")), row, persona),
         60,
@@ -684,8 +702,26 @@ def generate_copy_llm(
     *,
     use_cache: bool = True,
     cache_dir: Path | None = None,
+    llm_perf: LLMPerfCounters | None = None,
+    assigned_title_type: str | None = None,
+    title_diversity_hint: str = "",
+    batch_row_index: int = 0,
+    title_type_repeat_index: int = 1,
 ) -> GeneratedCopy:
-    prompt = build_llm_prompt(row, persona, points, plan)
+    assigned = assigned_title_type or _default_title_type(plan)
+    slot_hint = (
+        f"{title_diversity_hint}\n"
+        f"（本行在批次中的序号：第 {batch_row_index + 1} 条；"
+        f"本标题类型在本批次内第 {title_type_repeat_index} 次出现，请避免与同类型前序标题撞句。）"
+    )
+    prompt = build_llm_prompt(
+        row,
+        persona,
+        points,
+        plan,
+        assigned_title_type=assigned,
+        title_diversity_hint=slot_hint,
+    )
 
     try:
         config = _load_llm_config()
@@ -697,15 +733,22 @@ def generate_copy_llm(
             key = cache_key(model, prompt)
             cached = read_cached_raw(resolved_cache, key)
             if cached is not None:
-                return _generated_copy_from_llm_raw(
-                    row,
-                    persona,
-                    points,
-                    plan,
-                    prompt,
-                    cached,
-                    cache_hit=True,
-                )
+                try:
+                    result = _generated_copy_from_llm_raw(
+                        row,
+                        persona,
+                        points,
+                        plan,
+                        prompt,
+                        cached,
+                        cache_hit=True,
+                        canonical_title_type=assigned,
+                    )
+                    if llm_perf is not None:
+                        llm_perf.record_cache_hit()
+                    return result
+                except Exception:
+                    pass
 
         if not api_key:
             raise ValueError("未配置 LLM_API_KEY，已回退模板生成。")
@@ -722,17 +765,25 @@ def generate_copy_llm(
             client_kwargs["base_url"] = config["base_url"]
 
         client = OpenAI(**client_kwargs)
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "你只输出合法 JSON，禁止输出 Markdown 或额外解释。",
-                },
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.75,
-        )
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "你只输出合法 JSON，禁止输出 Markdown 或额外解释。",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.75,
+            )
+        except Exception:
+            if llm_perf is not None:
+                llm_perf.record_api_call()
+            raise
+        else:
+            if llm_perf is not None:
+                llm_perf.record_api_call()
         raw_content = response.choices[0].message.content or ""
         result = _generated_copy_from_llm_raw(
             row,
@@ -742,6 +793,7 @@ def generate_copy_llm(
             prompt,
             raw_content,
             cache_hit=False,
+            canonical_title_type=assigned,
         )
         if use_cache:
             key = cache_key(model, prompt)
@@ -758,6 +810,10 @@ def generate_copy_llm(
             llm_success=False,
             llm_error=str(exc),
             cache_hit=False,
+            assigned_title_type=assigned,
+            title_diversity_hint=title_diversity_hint,
+            batch_row_index=batch_row_index,
+            title_type_repeat_index=title_type_repeat_index,
         )
 
 
@@ -771,6 +827,11 @@ def generate_copy(
     *,
     llm_use_cache: bool = True,
     llm_cache_dir: Path | None = None,
+    llm_perf: LLMPerfCounters | None = None,
+    assigned_title_type: str | None = None,
+    title_diversity_hint: str = "",
+    batch_row_index: int = 0,
+    title_type_repeat_index: int = 1,
 ) -> GeneratedCopy:
     if use_llm or generation_mode == "大模型生成":
         return generate_copy_llm(
@@ -780,6 +841,20 @@ def generate_copy(
             plan,
             use_cache=llm_use_cache,
             cache_dir=llm_cache_dir,
+            llm_perf=llm_perf,
+            assigned_title_type=assigned_title_type,
+            title_diversity_hint=title_diversity_hint,
+            batch_row_index=batch_row_index,
+            title_type_repeat_index=title_type_repeat_index,
         )
 
-    return generate_copy_template(row, persona, points, plan)
+    return generate_copy_template(
+        row,
+        persona,
+        points,
+        plan,
+        assigned_title_type=assigned_title_type,
+        title_diversity_hint=title_diversity_hint,
+        batch_row_index=batch_row_index,
+        title_type_repeat_index=title_type_repeat_index,
+    )

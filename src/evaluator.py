@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -9,15 +10,29 @@ import pandas as pd
 
 from src.copy_generator import generate_copy
 from src.dedup import append_dedup_columns
+from src.llm_perf import LLMPerfCounters
 from src.persona import assign_persona
 from src.route_planner import plan_route
 from src.selling_points import parse_selling_points, selling_points_to_json, summarize_selling_points
+from src.title_diversity import (
+    append_title_diversity_audit,
+    assign_title_types_for_batch,
+    distinct_title_types_count,
+    title_type_max_share,
+)
 
 
 def _resolve_cache_dir(llm_cache_dir: str | Path | None) -> Path | None:
     if llm_cache_dir is None:
         return None
     return Path(llm_cache_dir)
+
+
+def _title_diversity_hint(batch_index: int, title_plan: list[str]) -> str:
+    if batch_index <= 0:
+        return "本批次多行生成：请勿套同一标题公式；避免与上一条标题开头六字雷同。"
+    pre = "、".join(title_plan[:batch_index])
+    return f"本批次前序行已用标题类型（供避让，勿机械照抄句式）：{pre}。请勿与上一条标题首六字相同。"
 
 
 def _process_one_row(
@@ -28,6 +43,10 @@ def _process_one_row(
     generation_mode: str,
     llm_use_cache: bool,
     llm_cache_dir: Path | None,
+    llm_perf: LLMPerfCounters | None,
+    assigned_title_type: str,
+    title_diversity_hint: str,
+    title_type_repeat_index: int,
 ) -> tuple[int, dict[str, Any]]:
     row_number = zero_index + 1
     selected_mode = "大模型生成" if use_llm else generation_mode
@@ -52,6 +71,11 @@ def _process_one_row(
         generation_mode=selected_mode,
         llm_use_cache=llm_use_cache,
         llm_cache_dir=llm_cache_dir,
+        llm_perf=llm_perf,
+        assigned_title_type=assigned_title_type,
+        title_diversity_hint=title_diversity_hint,
+        batch_row_index=zero_index,
+        title_type_repeat_index=title_type_repeat_index,
     )
 
     primary = selling_points[route_plan.primary_point_index % len(selling_points)] if selling_points else {}
@@ -74,6 +98,22 @@ def _process_one_row(
     return row_number, merged
 
 
+def _finalize_perf_out(
+    perf_out: dict[str, Any],
+    *,
+    elapsed: float,
+    processed_rows: int,
+    max_workers_used: int,
+    llm_perf: LLMPerfCounters | None,
+) -> None:
+    perf_out["elapsed_seconds"] = round(float(elapsed), 3)
+    perf_out["processed_rows"] = int(processed_rows)
+    perf_out["avg_seconds_per_row"] = round(float(elapsed) / processed_rows, 3) if processed_rows else 0.0
+    perf_out["max_workers_used"] = int(max_workers_used)
+    perf_out["llm_api_calls"] = int(llm_perf.llm_api_calls) if llm_perf is not None else 0
+    perf_out["llm_cache_hits"] = int(llm_perf.llm_cache_hits) if llm_perf is not None else 0
+
+
 def process_dataframe(
     df: pd.DataFrame,
     similarity_threshold: float = 0.45,
@@ -85,7 +125,11 @@ def process_dataframe(
     max_workers: int = 1,
     llm_use_cache: bool = True,
     llm_cache_dir: str | Path | None = None,
+    enable_semantic: bool = True,
+    semantic_threshold: float = 0.78,
+    perf_out: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
+    t0 = time.perf_counter()
     work_df = df if max_rows <= 0 else df.head(int(max_rows))
     tasks = [(i, row.to_dict()) for i, (_, row) in enumerate(work_df.iterrows())]
 
@@ -95,10 +139,34 @@ def process_dataframe(
     if not llm_mode:
         workers = 1
 
+    llm_perf: LLMPerfCounters | None = LLMPerfCounters() if (llm_mode and perf_out is not None) else None
+
     cache_path = _resolve_cache_dir(llm_cache_dir)
 
+    row_keys = [f"{rd.get('款号', '')}|{i}" for i, rd in tasks]
+    title_plan = assign_title_types_for_batch(len(tasks), row_keys)
+    type_repeat_counts: dict[str, int] = {}
+    title_type_repeat_ordinals: list[int] = []
+    for tt in title_plan:
+        type_repeat_counts[tt] = type_repeat_counts.get(tt, 0) + 1
+        title_type_repeat_ordinals.append(type_repeat_counts[tt])
+
     if workers == 1:
-        ordered = [_process_one_row(i, rd, use_llm=use_llm, generation_mode=generation_mode, llm_use_cache=llm_use_cache, llm_cache_dir=cache_path) for i, rd in tasks]
+        ordered = [
+            _process_one_row(
+                i,
+                rd,
+                use_llm=use_llm,
+                generation_mode=generation_mode,
+                llm_use_cache=llm_use_cache,
+                llm_cache_dir=cache_path,
+                llm_perf=llm_perf,
+                assigned_title_type=title_plan[i],
+                title_diversity_hint=_title_diversity_hint(i, title_plan),
+                title_type_repeat_index=title_type_repeat_ordinals[i],
+            )
+            for i, rd in tasks
+        ]
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
@@ -110,6 +178,10 @@ def process_dataframe(
                     generation_mode=generation_mode,
                     llm_use_cache=llm_use_cache,
                     llm_cache_dir=cache_path,
+                    llm_perf=llm_perf,
+                    assigned_title_type=title_plan[i],
+                    title_diversity_hint=_title_diversity_hint(i, title_plan),
+                    title_type_repeat_index=title_type_repeat_ordinals[i],
                 )
                 for i, rd in tasks
             ]
@@ -119,14 +191,27 @@ def process_dataframe(
     generated_rows = [row for _, row in ordered]
 
     result_df = pd.DataFrame(generated_rows)
+    elapsed = time.perf_counter() - t0
+
     if result_df.empty:
+        if perf_out is not None:
+            _finalize_perf_out(perf_out, elapsed=elapsed, processed_rows=n_tasks, max_workers_used=workers, llm_perf=llm_perf)
         return result_df
 
-    return append_dedup_columns(
+    out = append_dedup_columns(
         result_df,
-        threshold=similarity_threshold,
+        ngram_threshold=similarity_threshold,
         n=ngram_size,
+        enable_semantic=enable_semantic,
+        semantic_threshold=semantic_threshold,
     )
+    out = append_title_diversity_audit(out)
+    elapsed = time.perf_counter() - t0
+    if perf_out is not None:
+        perf_out["title_type_max_share"] = round(title_type_max_share(out), 4)
+        perf_out["title_type_distinct_count"] = distinct_title_types_count(out)
+        _finalize_perf_out(perf_out, elapsed=elapsed, processed_rows=n_tasks, max_workers_used=workers, llm_perf=llm_perf)
+    return out
 
 
 def calculate_metrics(result_df: pd.DataFrame) -> dict[str, Any]:
@@ -137,6 +222,8 @@ def calculate_metrics(result_df: pd.DataFrame) -> dict[str, Any]:
             "duplicate_rate": 0.0,
             "avg_similarity": 0.0,
             "max_similarity": 0.0,
+            "semantic_suspected_count": 0,
+            "max_semantic_similarity": 0.0,
             "high_risk_count": 0,
             "poc_score": 0,
         }
@@ -147,6 +234,13 @@ def calculate_metrics(result_df: pd.DataFrame) -> dict[str, Any]:
     duplicate_rate = suspected.mean()
     avg_similarity = similarities.mean()
     max_similarity = similarities.max()
+
+    if "语义超阈" in result_df.columns:
+        semantic_suspected = result_df["语义超阈"].eq("是").sum()
+    else:
+        semantic_suspected = 0
+    sem_col = pd.to_numeric(result_df.get("最大语义相似度", pd.Series(dtype=float)), errors="coerce").fillna(0)
+    max_semantic_similarity = float(sem_col.max()) if len(sem_col) else 0.0
 
     score = 100
     score -= min(45, duplicate_rate * 100 * 0.6)
@@ -160,6 +254,8 @@ def calculate_metrics(result_df: pd.DataFrame) -> dict[str, Any]:
         "duplicate_rate": float(duplicate_rate),
         "avg_similarity": float(avg_similarity),
         "max_similarity": float(max_similarity),
+        "semantic_suspected_count": int(semantic_suspected),
+        "max_semantic_similarity": max_semantic_similarity,
         "high_risk_count": int(high_risk.sum()),
         "poc_score": max(0, round(score, 1)),
         "route_distribution": result_df["卖点路线"].value_counts().to_dict(),

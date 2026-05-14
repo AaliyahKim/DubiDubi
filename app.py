@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 from src.data_loader import REQUIRED_COLUMNS, read_data
 from src.evaluator import calculate_metrics, process_dataframe, save_result_csv, to_csv_bytes
+from src.title_diversity import title_type_max_share
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -22,7 +23,7 @@ st.set_page_config(
 )
 
 st.title("小红书 AI 文案去重 POC")
-st.caption("人设固定 · 卖点结构化 · 路线变量分流 · 模板/大模型生成 · n-gram 去重检测")
+st.caption("人设固定 · 卖点结构化 · 路线变量分流 · 模板/大模型生成 · n-gram + 语义相似度去重检测")
 
 
 with st.sidebar:
@@ -34,6 +35,8 @@ with st.sidebar:
     max_workers = st.number_input("并发数（仅大模型模式生效）", min_value=1, max_value=32, value=1, step=1)
     llm_use_cache = st.toggle("启用 LLM 本地缓存", value=True)
     raw_cache_dir = st.text_input("LLM 缓存目录（相对项目根或绝对路径）", value="outputs/llm_cache")
+    enable_semantic = st.toggle("启用语义相似度检测", value=True)
+    semantic_threshold = st.slider("语义相似度阈值", 0.30, 0.99, 0.78, 0.01)
     use_sample = st.toggle("使用示例数据", value=False)
     if generation_mode == "大模型生成":
         load_dotenv(BASE_DIR / ".env", override=True)
@@ -81,6 +84,7 @@ llm_cache_dir = _cache_path if _cache_path.is_absolute() else (BASE_DIR / _cache
 run_clicked = st.button("生成文案并检测重复", type="primary", width="stretch")
 if run_clicked or ("result_df" not in st.session_state and use_sample):
     with st.spinner("正在结构化卖点、生成文案并计算相似度..."):
+        perf_out: dict = {}
         result_df = process_dataframe(
             input_df,
             similarity_threshold=similarity_threshold,
@@ -90,11 +94,15 @@ if run_clicked or ("result_df" not in st.session_state and use_sample):
             max_workers=int(max_workers),
             llm_use_cache=llm_use_cache,
             llm_cache_dir=llm_cache_dir,
+            enable_semantic=enable_semantic,
+            semantic_threshold=float(semantic_threshold),
+            perf_out=perf_out,
         )
         output_path = save_result_csv(result_df, BASE_DIR / "outputs")
         st.session_state["result_df"] = result_df
         st.session_state["output_path"] = str(output_path)
         st.session_state["generation_mode"] = generation_mode
+        st.session_state["last_perf"] = perf_out
 
 
 if "result_df" not in st.session_state:
@@ -105,12 +113,33 @@ result_df = st.session_state["result_df"]
 metrics = calculate_metrics(result_df)
 
 st.subheader("重复率指标")
-col1, col2, col3, col4, col5 = st.columns(5)
+col1, col2, col3, col4, col5, col6, col7 = st.columns(7)
 col1.metric("生成条数", metrics["total"])
 col2.metric("疑似重复数", metrics["suspected_count"])
 col3.metric("疑似重复率", f"{metrics['duplicate_rate']:.1%}")
-col4.metric("最大相似度", f"{metrics['max_similarity']:.2f}")
+col4.metric("最大 n-gram 相似度", f"{metrics['max_similarity']:.2f}")
 col5.metric("POC 评分", metrics["poc_score"])
+col6.metric("语义疑似重复数", metrics.get("semantic_suspected_count", 0))
+col7.metric("最大语义相似度", f"{metrics.get('max_semantic_similarity', 0.0):.2f}")
+
+st.subheader("性能验收（POC 0.3-A）")
+perf = st.session_state.get("last_perf")
+if perf:
+    sla_seconds = 30.0
+    p1, p2, p3, p4, p5, p6 = st.columns(6)
+    p1.metric("总处理条数", perf.get("processed_rows", 0))
+    p2.metric("总耗时（秒）", f"{perf.get('elapsed_seconds', 0.0):.2f}")
+    p3.metric("平均单条耗时（秒）", f"{perf.get('avg_seconds_per_row', 0.0):.3f}")
+    p4.metric("LLM 实际调用次数", perf.get("llm_api_calls", 0))
+    p5.metric("缓存命中次数", perf.get("llm_cache_hits", 0))
+    p6.metric("并发数", perf.get("max_workers_used", 0))
+    if float(perf.get("elapsed_seconds", 0.0)) > sla_seconds:
+        st.warning("超过 30 秒目标，建议提高并发、开启缓存或使用更快模型。")
+else:
+    st.caption("请点击「生成文案并检测重复」后，将显示本轮总耗时与 LLM 调用统计。")
+
+if "标题类型" in result_df.columns and title_type_max_share(result_df) > 0.4:
+    st.warning("标题类型分布过于集中，建议检查批次或调高模型随机性。")
 
 tabs = st.tabs(["生成结果", "结构化卖点", "路线分布", "下载"])
 
@@ -134,6 +163,8 @@ with tabs[0]:
         "是否命中缓存",
         "LLM 错误信息",
         "标题类型",
+        "标题是否重复",
+        "标题句式是否相似",
         "内容角度",
         "使用主卖点",
         "使用辅卖点",
@@ -150,7 +181,13 @@ with tabs[0]:
         "是否泄露内部信息",
         "是否人设植入生硬",
         "最大相似度",
+        "最相似行号",
+        "最大语义相似度",
+        "语义最相似行号",
+        "最相似文本摘要",
+        "语义超阈",
         "是否疑似重复",
+        "重复原因",
         "重复风险",
         "处理建议",
     ]
