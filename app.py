@@ -30,6 +30,10 @@ with st.sidebar:
     generation_mode = st.radio("生成模式", ["模板生成", "大模型生成"], index=0)
     similarity_threshold = st.slider("疑似重复阈值", 0.20, 0.80, 0.45, 0.01)
     ngram_size = st.selectbox("n-gram 粒度", [2, 3, 4, 5], index=1)
+    max_rows = st.number_input("最大处理条数（0=不限制）", min_value=0, max_value=100_000, value=0, step=1)
+    max_workers = st.number_input("并发数（仅大模型模式生效）", min_value=1, max_value=32, value=1, step=1)
+    llm_use_cache = st.toggle("启用 LLM 本地缓存", value=True)
+    raw_cache_dir = st.text_input("LLM 缓存目录（相对项目根或绝对路径）", value="outputs/llm_cache")
     use_sample = st.toggle("使用示例数据", value=False)
     if generation_mode == "大模型生成":
         load_dotenv(BASE_DIR / ".env", override=True)
@@ -71,6 +75,9 @@ if input_df is None:
 st.subheader("原始数据")
 st.dataframe(input_df, width="stretch", height=280)
 
+_cache_path = Path(raw_cache_dir).expanduser()
+llm_cache_dir = _cache_path if _cache_path.is_absolute() else (BASE_DIR / _cache_path).resolve()
+
 run_clicked = st.button("生成文案并检测重复", type="primary", width="stretch")
 if run_clicked or ("result_df" not in st.session_state and use_sample):
     with st.spinner("正在结构化卖点、生成文案并计算相似度..."):
@@ -79,6 +86,10 @@ if run_clicked or ("result_df" not in st.session_state and use_sample):
             similarity_threshold=similarity_threshold,
             ngram_size=int(ngram_size),
             generation_mode=generation_mode,
+            max_rows=int(max_rows),
+            max_workers=int(max_workers),
+            llm_use_cache=llm_use_cache,
+            llm_cache_dir=llm_cache_dir,
         )
         output_path = save_result_csv(result_df, BASE_DIR / "outputs")
         st.session_state["result_df"] = result_df
@@ -120,6 +131,7 @@ with tabs[0]:
         "语气变量",
         "模型组合ID",
         "是否 LLM 生成成功",
+        "是否命中缓存",
         "LLM 错误信息",
         "标题类型",
         "内容角度",

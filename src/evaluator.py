@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,59 +14,109 @@ from src.route_planner import plan_route
 from src.selling_points import parse_selling_points, selling_points_to_json, summarize_selling_points
 
 
+def _resolve_cache_dir(llm_cache_dir: str | Path | None) -> Path | None:
+    if llm_cache_dir is None:
+        return None
+    return Path(llm_cache_dir)
+
+
+def _process_one_row(
+    zero_index: int,
+    row_dict: dict[str, Any],
+    *,
+    use_llm: bool,
+    generation_mode: str,
+    llm_use_cache: bool,
+    llm_cache_dir: Path | None,
+) -> tuple[int, dict[str, Any]]:
+    row_number = zero_index + 1
+    selected_mode = "大模型生成" if use_llm else generation_mode
+
+    persona = assign_persona(
+        guide_id=row_dict.get("DA工号", ""),
+        guide_name=row_dict.get("导购姓名", ""),
+        city=row_dict.get("城市", ""),
+    )
+    selling_points = parse_selling_points(row_dict.get("必买理由", ""))
+    route_plan = plan_route(
+        sku=row_dict.get("款号", ""),
+        row_number=row_number,
+        selling_point_count=len(selling_points),
+    )
+    copy = generate_copy(
+        row_dict,
+        persona,
+        selling_points,
+        route_plan,
+        use_llm=use_llm,
+        generation_mode=selected_mode,
+        llm_use_cache=llm_use_cache,
+        llm_cache_dir=llm_cache_dir,
+    )
+
+    primary = selling_points[route_plan.primary_point_index % len(selling_points)] if selling_points else {}
+    secondary = selling_points[route_plan.secondary_point_index % len(selling_points)] if selling_points else {}
+
+    merged = {
+        "原始行号": row_number,
+        **row_dict,
+        **persona.to_dict(),
+        "结构化卖点JSON": selling_points_to_json(selling_points),
+        "卖点摘要": summarize_selling_points(selling_points),
+        "主卖点名称": primary.get("卖点名称", ""),
+        "主卖点类型": primary.get("卖点类型", ""),
+        "主卖点用户价值": primary.get("用户价值", ""),
+        "辅卖点名称": secondary.get("卖点名称", ""),
+        "辅卖点类型": secondary.get("卖点类型", ""),
+        **route_plan.to_dict(),
+        **copy.to_dict(),
+    }
+    return row_number, merged
+
+
 def process_dataframe(
     df: pd.DataFrame,
     similarity_threshold: float = 0.45,
     ngram_size: int = 3,
     use_llm: bool = False,
     generation_mode: str = "模板生成",
+    *,
+    max_rows: int = 0,
+    max_workers: int = 1,
+    llm_use_cache: bool = True,
+    llm_cache_dir: str | Path | None = None,
 ) -> pd.DataFrame:
-    generated_rows: list[dict[str, Any]] = []
-    selected_mode = "大模型生成" if use_llm else generation_mode
+    work_df = df if max_rows <= 0 else df.head(int(max_rows))
+    tasks = [(i, row.to_dict()) for i, (_, row) in enumerate(work_df.iterrows())]
 
-    for zero_index, (_, row) in enumerate(df.iterrows()):
-        row_number = zero_index + 1
-        row_dict = row.to_dict()
+    llm_mode = use_llm or generation_mode == "大模型生成"
+    n_tasks = len(tasks)
+    workers = max(1, min(int(max_workers), n_tasks)) if n_tasks else 1
+    if not llm_mode:
+        workers = 1
 
-        persona = assign_persona(
-            guide_id=row_dict.get("DA工号", ""),
-            guide_name=row_dict.get("导购姓名", ""),
-            city=row_dict.get("城市", ""),
-        )
-        selling_points = parse_selling_points(row_dict.get("必买理由", ""))
-        route_plan = plan_route(
-            sku=row_dict.get("款号", ""),
-            row_number=row_number,
-            selling_point_count=len(selling_points),
-        )
-        copy = generate_copy(
-            row_dict,
-            persona,
-            selling_points,
-            route_plan,
-            use_llm=use_llm,
-            generation_mode=selected_mode,
-        )
+    cache_path = _resolve_cache_dir(llm_cache_dir)
 
-        primary = selling_points[route_plan.primary_point_index % len(selling_points)] if selling_points else {}
-        secondary = selling_points[route_plan.secondary_point_index % len(selling_points)] if selling_points else {}
+    if workers == 1:
+        ordered = [_process_one_row(i, rd, use_llm=use_llm, generation_mode=generation_mode, llm_use_cache=llm_use_cache, llm_cache_dir=cache_path) for i, rd in tasks]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    _process_one_row,
+                    i,
+                    rd,
+                    use_llm=use_llm,
+                    generation_mode=generation_mode,
+                    llm_use_cache=llm_use_cache,
+                    llm_cache_dir=cache_path,
+                )
+                for i, rd in tasks
+            ]
+            ordered = [f.result() for f in futures]
 
-        generated_rows.append(
-            {
-                "原始行号": row_number,
-                **row_dict,
-                **persona.to_dict(),
-                "结构化卖点JSON": selling_points_to_json(selling_points),
-                "卖点摘要": summarize_selling_points(selling_points),
-                "主卖点名称": primary.get("卖点名称", ""),
-                "主卖点类型": primary.get("卖点类型", ""),
-                "主卖点用户价值": primary.get("用户价值", ""),
-                "辅卖点名称": secondary.get("卖点名称", ""),
-                "辅卖点类型": secondary.get("卖点类型", ""),
-                **route_plan.to_dict(),
-                **copy.to_dict(),
-            }
-        )
+    ordered.sort(key=lambda item: item[0])
+    generated_rows = [row for _, row in ordered]
 
     result_df = pd.DataFrame(generated_rows)
     if result_df.empty:

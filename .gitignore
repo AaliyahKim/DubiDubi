@@ -6,4 +6,5 @@ outputs/*.log
 outputs/*.pid
 outputs/cache.json
 outputs/*.csv
+outputs/llm_cache/
 .DS_Store

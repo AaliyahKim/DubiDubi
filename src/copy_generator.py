@@ -9,6 +9,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from src.llm_cache import cache_key, read_cached_raw, write_cached_raw
 from src.persona import Persona
 from src.route_planner import RoutePlan
 
@@ -138,12 +139,18 @@ class GeneratedCopy:
     has_internal_info_leak: bool = False
     has_stiff_persona_insert: bool = False
     raw_llm_response: str = ""
+    cache_hit: bool | None = None
 
     def to_dict(self) -> dict[str, object]:
         if self.llm_success is None:
             llm_success_text = "不适用"
         else:
             llm_success_text = "是" if self.llm_success else "否"
+
+        if self.cache_hit is None:
+            cache_hit_text = "不适用"
+        else:
+            cache_hit_text = "是" if self.cache_hit else "否"
 
         return {
             "生成模式": self.generation_mode,
@@ -152,6 +159,7 @@ class GeneratedCopy:
             "LLM Prompt预留": self.llm_prompt,
             "生成方式": self.generator,
             "是否 LLM 生成成功": llm_success_text,
+            "是否命中缓存": cache_hit_text,
             "LLM 错误信息": self.llm_error,
             "使用主卖点": self.used_primary_point,
             "使用辅卖点": self.used_secondary_point,
@@ -497,6 +505,7 @@ def generate_copy_template(
     generator: str = "template-v1",
     llm_success: bool | None = None,
     llm_error: str = "",
+    cache_hit: bool | None = None,
 ) -> GeneratedCopy:
     sku = str(row.get("款号", "")).strip() or "这件单品"
     city = str(row.get("城市", "")).strip() or persona.city or "日常"
@@ -562,6 +571,7 @@ def generate_copy_template(
         title_type=_default_title_type(plan),
         persona_usage=f"以{persona.tone}表达，关注{persona.content_angle}",
         xhs_quality_reason="用试穿场景、上身感和搭配建议组织内容",
+        cache_hit=cache_hit,
         **quality,
     )
 
@@ -593,22 +603,110 @@ def _normalize_used_points(
     return used_primary, used_secondary
 
 
+def _default_llm_cache_dir() -> Path:
+    return PROJECT_ROOT / "outputs" / "llm_cache"
+
+
+def _generated_copy_from_llm_raw(
+    row: dict[str, Any],
+    persona: Persona,
+    points: list[dict[str, str]],
+    plan: RoutePlan,
+    prompt: str,
+    raw_content: str,
+    *,
+    cache_hit: bool,
+) -> GeneratedCopy:
+    primary = _point(points, plan.primary_point_index)
+    secondary = _point(points, plan.secondary_point_index)
+    primary_name = _point_name(primary)
+    secondary_name = _point_name(secondary)
+    data = parse_llm_json(raw_content)
+
+    raw_title = str(data.get("title", ""))
+    raw_body = str(data.get("body", ""))
+    title = _limit(sanitize_output_text(raw_title, row, persona), 20)
+    body = _limit(sanitize_output_text(raw_body, row, persona), 300)
+    if not title or not body:
+        raise ValueError("模型 JSON 缺少 title 或 body。")
+
+    used_primary, used_secondary = _normalize_used_points(data, primary_name, secondary_name)
+    persona_usage = _limit(
+        sanitize_output_text(str(data.get("persona_usage") or data.get("style_reason", "")), row, persona),
+        50,
+    )
+    content_angle = _limit(
+        sanitize_output_text(str(data.get("content_angle", "")), row, persona),
+        30,
+    ) or _default_content_angle(plan, primary)
+    title_type = str(data.get("title_type", "")).strip() or _default_title_type(plan)
+    xhs_quality_reason = _limit(
+        sanitize_output_text(str(data.get("xhs_quality_reason", "")), row, persona),
+        60,
+    )
+    quality = evaluate_copy_quality(
+        title=title,
+        body=body,
+        row=row,
+        persona=persona,
+        primary=primary,
+        plan=plan,
+        raw_title=raw_title,
+        raw_body=raw_body,
+    )
+
+    return GeneratedCopy(
+        title=title,
+        body=body,
+        llm_prompt=prompt,
+        generator="llm-openai-compatible",
+        generation_mode="大模型生成",
+        llm_success=True,
+        llm_error="",
+        used_primary_point=used_primary,
+        used_secondary_point=used_secondary,
+        style_reason=persona_usage,
+        content_angle=content_angle,
+        title_type=title_type,
+        persona_usage=persona_usage,
+        xhs_quality_reason=xhs_quality_reason,
+        raw_llm_response=raw_content,
+        cache_hit=cache_hit,
+        **quality,
+    )
+
+
 def generate_copy_llm(
     row: dict[str, Any],
     persona: Persona,
     points: list[dict[str, str]],
     plan: RoutePlan,
+    *,
+    use_cache: bool = True,
+    cache_dir: Path | None = None,
 ) -> GeneratedCopy:
     prompt = build_llm_prompt(row, persona, points, plan)
-    primary = _point(points, plan.primary_point_index)
-    secondary = _point(points, plan.secondary_point_index)
-    primary_name = _point_name(primary)
-    secondary_name = _point_name(secondary)
 
     try:
         config = _load_llm_config()
         api_key = str(config["api_key"] or "")
         model = str(config["model"] or "")
+        resolved_cache = cache_dir if cache_dir is not None else _default_llm_cache_dir()
+
+        if use_cache and model:
+            key = cache_key(model, prompt)
+            cached = read_cached_raw(resolved_cache, key)
+            if cached is not None:
+                return _generated_copy_from_llm_raw(
+                    row,
+                    persona,
+                    points,
+                    plan,
+                    prompt,
+                    cached,
+                    cache_hit=True,
+                )
+
         if not api_key:
             raise ValueError("未配置 LLM_API_KEY，已回退模板生成。")
         if not model:
@@ -636,58 +734,19 @@ def generate_copy_llm(
             temperature=0.75,
         )
         raw_content = response.choices[0].message.content or ""
-        data = parse_llm_json(raw_content)
-
-        raw_title = str(data.get("title", ""))
-        raw_body = str(data.get("body", ""))
-        title = _limit(sanitize_output_text(raw_title, row, persona), 20)
-        body = _limit(sanitize_output_text(raw_body, row, persona), 300)
-        if not title or not body:
-            raise ValueError("模型 JSON 缺少 title 或 body。")
-
-        used_primary, used_secondary = _normalize_used_points(data, primary_name, secondary_name)
-        persona_usage = _limit(
-            sanitize_output_text(str(data.get("persona_usage") or data.get("style_reason", "")), row, persona),
-            50,
+        result = _generated_copy_from_llm_raw(
+            row,
+            persona,
+            points,
+            plan,
+            prompt,
+            raw_content,
+            cache_hit=False,
         )
-        content_angle = _limit(
-            sanitize_output_text(str(data.get("content_angle", "")), row, persona),
-            30,
-        ) or _default_content_angle(plan, primary)
-        title_type = str(data.get("title_type", "")).strip() or _default_title_type(plan)
-        xhs_quality_reason = _limit(
-            sanitize_output_text(str(data.get("xhs_quality_reason", "")), row, persona),
-            60,
-        )
-        quality = evaluate_copy_quality(
-            title=title,
-            body=body,
-            row=row,
-            persona=persona,
-            primary=primary,
-            plan=plan,
-            raw_title=raw_title,
-            raw_body=raw_body,
-        )
-
-        return GeneratedCopy(
-            title=title,
-            body=body,
-            llm_prompt=prompt,
-            generator="llm-openai-compatible",
-            generation_mode="大模型生成",
-            llm_success=True,
-            llm_error="",
-            used_primary_point=used_primary,
-            used_secondary_point=used_secondary,
-            style_reason=persona_usage,
-            content_angle=content_angle,
-            title_type=title_type,
-            persona_usage=persona_usage,
-            xhs_quality_reason=xhs_quality_reason,
-            raw_llm_response=raw_content,
-            **quality,
-        )
+        if use_cache:
+            key = cache_key(model, prompt)
+            write_cached_raw(resolved_cache, key, model, raw_content)
+        return result
     except Exception as exc:  # noqa: BLE001 - one row should not break the whole batch.
         return generate_copy_template(
             row=row,
@@ -698,6 +757,7 @@ def generate_copy_llm(
             generator="template-v1-fallback",
             llm_success=False,
             llm_error=str(exc),
+            cache_hit=False,
         )
 
 
@@ -708,8 +768,18 @@ def generate_copy(
     plan: RoutePlan,
     use_llm: bool = False,
     generation_mode: str = "模板生成",
+    *,
+    llm_use_cache: bool = True,
+    llm_cache_dir: Path | None = None,
 ) -> GeneratedCopy:
     if use_llm or generation_mode == "大模型生成":
-        return generate_copy_llm(row, persona, points, plan)
+        return generate_copy_llm(
+            row,
+            persona,
+            points,
+            plan,
+            use_cache=llm_use_cache,
+            cache_dir=llm_cache_dir,
+        )
 
     return generate_copy_template(row, persona, points, plan)
