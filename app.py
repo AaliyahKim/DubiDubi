@@ -28,6 +28,24 @@ st.markdown(
 )
 
 
+def _repeat_risk_status_label(row: pd.Series) -> str:
+    """业务演示用：弱化「最终是否通过」，突出去重与重写叙事。"""
+    rw = str(row.get("是否触发重写", "否") or "否").strip()
+    if rw == "是":
+        return "已重写"
+    sus = str(row.get("是否疑似重复", "否") or "否").strip() if "是否疑似重复" in row.index else "否"
+    if sus == "是":
+        return "需关注"
+    final = (
+        str(row.get("最终是否通过", "否") or "否").strip()
+        if "最终是否通过" in row.index
+        else "否"
+    )
+    if final != "是":
+        return "需关注"
+    return "低风险"
+
+
 def _guide_display_cell(row: pd.Series) -> str:
     name = str(row.get("导购姓名", "") or "").strip()
     da = str(row.get("DA工号", "") or "").strip()
@@ -56,7 +74,7 @@ def _business_summary_table(df: pd.DataFrame) -> pd.DataFrame:
             "内容角度": df["内容角度"] if "内容角度" in df.columns else "",
             "重复原因": df["重复原因"] if "重复原因" in df.columns else "",
             "是否重写": df["是否触发重写"] if "是否触发重写" in df.columns else "否",
-            "最终是否通过": df["最终是否通过"] if "最终是否通过" in df.columns else "",
+            "重复风险状态": df.apply(_repeat_risk_status_label, axis=1),
         }
     )
     return out
@@ -64,7 +82,7 @@ def _business_summary_table(df: pd.DataFrame) -> pd.DataFrame:
 
 def _rewrite_explain_table(df: pd.DataFrame) -> pd.DataFrame:
     """去重与重写说明 Tab。"""
-    base_cols = ["重复原因", "重写前标题", "重写后标题", "重写前正文", "重写后正文", "最终是否通过"]
+    base_cols = ["重复原因", "重写前标题", "重写后标题", "重写前正文", "重写后正文"]
     avail = [c for c in base_cols if c in df.columns]
     if not avail:
         return pd.DataFrame()
@@ -75,22 +93,32 @@ def _rewrite_explain_table(df: pd.DataFrame) -> pd.DataFrame:
     if "生成正文" in df.columns and "重写后正文" in view.columns:
         b = view["重写后正文"].fillna("").astype(str).str.strip()
         view["重写后正文"] = b.where(b != "", df["生成正文"].reindex(view.index))
+    view["重复风险状态"] = df.apply(_repeat_risk_status_label, axis=1)
     return view
 
 
-def _business_core_counts(df: pd.DataFrame, perf: dict | None) -> tuple[int, int, float, int, int, float]:
+def _business_demo_metrics(df: pd.DataFrame, perf: dict | None, metrics: dict) -> tuple[int, int, float, int, float, float]:
+    """业务演示模式顶部指标（与 calculate_metrics 口径一致）。"""
     total = int(len(df))
+    suspected = int(metrics.get("suspected_count", 0))
+    dup_rate = float(metrics.get("duplicate_rate", 0.0) or 0.0)
+    max_sem = float(metrics.get("max_semantic_similarity", 0.0) or 0.0)
     if total == 0:
-        return 0, 0, 0.0, 0, 0, 0.0
-    pass_s = df["最终是否通过"].astype(str) if "最终是否通过" in df.columns else pd.Series(["否"] * total)
-    final_ok = int((pass_s == "是").sum())
-    rate = final_ok / total if total else 0.0
-    sus = df["是否疑似重复"].astype(str) if "是否疑似重复" in df.columns else pd.Series(["否"] * total)
-    suspected = int((sus == "是").sum())
-    rw_s = df["是否触发重写"].astype(str) if "是否触发重写" in df.columns else pd.Series(["否"] * total)
-    auto_rw = int((rw_s == "是").sum())
+        return 0, 0, 0.0, 0, max_sem, 0.0
+    if "是否触发重写" in df.columns:
+        auto_rw = int((df["是否触发重写"].astype(str).str.strip() == "是").sum())
+    else:
+        auto_rw = 0
     elapsed = float(perf.get("elapsed_seconds", 0.0) or 0.0) if perf else 0.0
-    return total, final_ok, rate, suspected, auto_rw, elapsed
+    return total, suspected, dup_rate, auto_rw, max_sem, elapsed
+
+
+def _internal_rule_pass_stats(df: pd.DataFrame) -> tuple[int, float]:
+    n = int(len(df))
+    if n == 0 or "最终是否通过" not in df.columns:
+        return 0, 0.0
+    ok = int((df["最终是否通过"].astype(str).str.strip() == "是").sum())
+    return ok, ok / n
 
 
 with st.sidebar:
@@ -202,15 +230,24 @@ if tech_mode:
     col5.metric("POC 评分", metrics["poc_score"])
     col6.metric("语义疑似重复数", metrics.get("semantic_suspected_count", 0))
     col7.metric("最大语义相似度", f"{metrics.get('max_semantic_similarity', 0.0):.2f}")
+    i_ok, i_rate = _internal_rule_pass_stats(result_df)
+    ic1, ic2 = st.columns(2)
+    ic1.metric("内部规则通过数", i_ok)
+    ic2.metric("内部规则通过率", f"{i_rate:.1%}")
+    st.caption(
+        "该指标为 POC 内部质量与去重规则的综合判断结果，不代表小红书官方审核结果。"
+    )
 else:
     st.subheader("核心指标")
-    total, final_ok, rate, suspected, auto_rw, elapsed = _business_core_counts(result_df, perf)
+    total, suspected, dup_rate, auto_rw, max_sem, elapsed = _business_demo_metrics(
+        result_df, perf, metrics
+    )
     b1, b2, b3, b4, b5, b6 = st.columns(6)
     b1.metric("生成条数", total)
-    b2.metric("最终通过条数", final_ok)
-    b3.metric("最终通过率", f"{rate:.1%}")
-    b4.metric("疑似重复数", suspected)
-    b5.metric("自动重写数", auto_rw)
+    b2.metric("疑似重复数", suspected)
+    b3.metric("疑似重复率", f"{dup_rate:.1%}")
+    b4.metric("自动重写数", auto_rw)
+    b5.metric("最大语义相似度", f"{max_sem:.2f}")
     b6.metric("总耗时（秒）", f"{elapsed:.2f}")
 
 if tech_mode:
