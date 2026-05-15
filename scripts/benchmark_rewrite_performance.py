@@ -41,6 +41,7 @@ def _mock_rewrite_gc(
     use_cache: bool = True,
     cache_dir=None,
     llm_perf=None,
+    **kwargs: object,
 ) -> GeneratedCopy:
     time.sleep(0.06)
     with _con_lock:

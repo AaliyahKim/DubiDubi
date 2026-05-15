@@ -35,6 +35,7 @@ def _mock_rewrite_gc(
     use_cache: bool = True,
     cache_dir=None,
     llm_perf=None,
+    **kwargs: object,
 ) -> GeneratedCopy:
     _mock_ctr["n"] += 1
     n = _mock_ctr["n"]

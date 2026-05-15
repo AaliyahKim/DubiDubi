@@ -15,6 +15,14 @@ from src.llm_perf import LLMPerfCounters
 from src.persona import Persona
 from src.route_planner import RewriteRouteAssignment, RoutePlan
 from src.title_diversity import TITLE_TYPES_ALL, examples_for_title_type, pick_template_title
+from src.copy_structure_diversity import (
+    ALLOWED_EMOJI_CHARS,
+    BODY_STRUCTURE_NAMES,
+    EMOJI_STYLE_KEYS,
+    FORBIDDEN_EMOJI_CHARS,
+    body_instruction,
+)
+from src.prompt_rules import LLM_REWRITE_STYLE_ALIGN, LLM_XHS_INTRO_BLOCK
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +61,10 @@ FORBIDDEN_TERMS = [
     "内部账号 ID",
     "买爆",
     "必须买",
+    "必入",
+    "闭眼冲",
+    "爆款",
+    "神仙单品",
 ]
 
 SENSITIVE_FIELD_NAMES = [
@@ -128,9 +140,13 @@ class GeneratedCopy:
     llm_error: str = ""
     used_primary_point: str = ""
     used_secondary_point: str = ""
+    main_selling_point: str = ""
     style_reason: str = ""
     content_angle: str = ""
     title_type: str = ""
+    title_structure: str = ""
+    body_structure: str = ""
+    emoji_style: str = ""
     persona_usage: str = ""
     xhs_quality_reason: str = ""
     body_char_count: int = 0
@@ -155,6 +171,8 @@ class GeneratedCopy:
         else:
             cache_hit_text = "是" if self.cache_hit else "否"
 
+        ts = self.title_structure or self.title_type
+        msp = (self.main_selling_point or self.used_primary_point or "").strip()
         return {
             "生成模式": self.generation_mode,
             "生成标题": self.title,
@@ -166,8 +184,12 @@ class GeneratedCopy:
             "LLM 错误信息": self.llm_error,
             "使用主卖点": self.used_primary_point,
             "使用辅卖点": self.used_secondary_point,
+            "主卖点": msp,
             "人设匹配理由": self.style_reason,
+            "标题结构类型": ts,
             "标题类型": self.title_type,
+            "正文结构类型": self.body_structure,
+            "emoji使用方式": self.emoji_style,
             "内容角度": self.content_angle,
             "小红书质量理由": self.xhs_quality_reason,
             "人设使用说明": self.persona_usage,
@@ -198,6 +220,27 @@ def _limit(text: str, max_len: int) -> str:
     if len(text) <= max_len:
         return text
     return text[: max_len - 1].rstrip("，。；、 ") + "…"
+
+
+def _compact_body_len(text: str) -> int:
+    return len(re.sub(r"\s+", "", text))
+
+
+def _limit_body_compact(text: str, max_compact: int) -> str:
+    """按「去空白后的字符数」截断，尽量保留换行分段。"""
+    t = str(text)
+    if _compact_body_len(t) <= max_compact:
+        return t
+    acc: list[str] = []
+    cnt = 0
+    for ch in t:
+        if not ch.isspace():
+            if cnt >= max_compact - 1:
+                acc.append("…")
+                break
+            cnt += 1
+        acc.append(ch)
+    return "".join(acc).rstrip()
 
 
 def sanitize_copy(text: str) -> str:
@@ -251,15 +294,236 @@ def _sensitive_values(row: dict[str, Any], persona: Persona) -> list[str]:
     return sorted(set(values), key=len, reverse=True)
 
 
-def sanitize_sensitive_copy(text: str, row: dict[str, Any], persona: Persona) -> str:
+def sanitize_sensitive_copy(
+    text: str, row: dict[str, Any], persona: Persona, *, preserve_breaks: bool = False
+) -> str:
     cleaned = text
     for value in _sensitive_values(row, persona):
         cleaned = cleaned.replace(value, "")
+    if preserve_breaks:
+        lines = [" ".join(ln.split()) for ln in cleaned.splitlines()]
+        return "\n".join(lines).strip()
     return " ".join(cleaned.split())
 
 
 def sanitize_output_text(text: str, row: dict[str, Any], persona: Persona) -> str:
     return sanitize_sensitive_copy(sanitize_copy(text), row, persona)
+
+
+def sanitize_body_output_text(text: str, row: dict[str, Any], persona: Persona) -> str:
+    """正文保留分段换行，仅清理禁词与敏感信息。"""
+    cleaned = text
+    for term in sorted(FORBIDDEN_TERMS, key=len, reverse=True):
+        cleaned = cleaned.replace(term, "")
+    return sanitize_sensitive_copy(cleaned, row, persona, preserve_breaks=True)
+
+
+def _strip_disallowed_emojis(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        if ch in FORBIDDEN_EMOJI_CHARS:
+            continue
+        o = ord(ch)
+        if ch in ALLOWED_EMOJI_CHARS:
+            out.append(ch)
+            continue
+        if 0x1F300 <= o <= 0x1FAFF or 0x2600 <= o <= 0x26FF or 0x2700 <= o <= 0x27BF or 0x1F900 <= o <= 0x1F9FF:
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _remove_extra_allowed_emoji(text: str, keep: int) -> str:
+    if keep <= 0:
+        return "".join(c for c in text if c not in ALLOWED_EMOJI_CHARS)
+    used = 0
+    out: list[str] = []
+    for c in text:
+        if c in ALLOWED_EMOJI_CHARS:
+            if used < keep:
+                out.append(c)
+                used += 1
+            continue
+        out.append(c)
+    return "".join(out)
+
+
+def apply_emoji_style(title: str, body: str, style_key: str) -> tuple[str, str]:
+    title = _strip_disallowed_emojis(title)
+    body = _strip_disallowed_emojis(body)
+    if style_key == "none":
+        return _remove_extra_allowed_emoji(title, 0), _remove_extra_allowed_emoji(body, 0)
+    if style_key == "title_only":
+        return _remove_extra_allowed_emoji(title, 1), _remove_extra_allowed_emoji(body, 0)
+    if style_key in ("body_light", "section_marker"):
+        return _remove_extra_allowed_emoji(title, 0), _remove_extra_allowed_emoji(body, 2)
+    if style_key == "soft_xhs":
+        t2 = _remove_extra_allowed_emoji(title, 1)
+        b2 = _remove_extra_allowed_emoji(body, 2)
+        tc = sum(1 for c in t2 if c in ALLOWED_EMOJI_CHARS)
+        bc = sum(1 for c in b2 if c in ALLOWED_EMOJI_CHARS)
+        while tc + bc > 3 and bc > 0:
+            b2 = _remove_extra_allowed_emoji(b2, bc - 1)
+            bc -= 1
+        while tc + bc > 3 and tc > 0:
+            t2 = _remove_extra_allowed_emoji(t2, tc - 1)
+            tc -= 1
+        return t2, b2
+    return _remove_extra_allowed_emoji(title, 0), _remove_extra_allowed_emoji(body, 0)
+
+
+def _template_body_variants(
+    body_structure: str,
+    *,
+    scene: str,
+    city: str,
+    primary: dict[str, str],
+    secondary: dict[str, str],
+    persona_hint: str,
+) -> str:
+    mj = (primary.get("卖点名称") or "主卖点").strip()
+    fj = (secondary.get("卖点名称") or "辅卖点").strip()
+    uv = (primary.get("用户价值") or "日常更好穿").strip()
+    pd = (primary.get("卖点描述") or uv).strip()
+    pd_short = _limit(pd, 40) if pd else uv
+    sfv = (secondary.get("用户价值") or "").strip()
+    sc = scene or "日常"
+
+    templates: dict[str, str] = {
+        "场景开头 + 卖点体验 + 搭配建议": (
+            f"出门一趟，更在意上身是不是省心。\n\n"
+            f"{mj}带来的体感是{uv}，{pd_short}。\n\n"
+            f"我会用简单下装托一下，整体更松弛；{fj}也能补一点层次。"
+        ),
+        "先结论 + 三点原因 + 适合人群": (
+            f"结论先说：这件属于「耐看、好搭」的那类。\n\n"
+            f"原因①版型线条干净；②{mj}对应{uv}；③{fj}把细节补上不无聊。\n\n"
+            f"更适合想日常省心、又不想穿得太随便的人。"
+        ),
+        "今日人设 + 单品细节 + 场景转换": (
+            f"今天想走清爽一点的人设，不靠堆砌单品。\n\n"
+            f"这件的细节在{mj}：{pd_short}。\n\n"
+            f"下班把下装换松一点，气质就从「得体」切到「放松」。"
+        ),
+        "反差开头 + 上身体验 + 搭配落点": (
+            f"以为会很普通，上身反而更精神。\n\n"
+            f"{mj}的{uv}，贴肤和松量都刚好。\n\n"
+            f"搭配落点：利落下装 + 干净鞋子，{sc}也不突兀。"
+        ),
+        "情绪开头 + 面料体验 + 版型体验": (
+            f"最近很喜欢这种不费力的干净感。\n\n"
+            f"面料贴肤是细腻那一挂，透气也更安心。\n\n"
+            f"版型肩腰线条利落，{mj}的{uv}会更明显。"
+        ),
+        "清单型：喜欢的 3 个点": (
+            f"喜欢的 3 个点：\n\n"
+            f"① {mj}，{uv}。\n\n"
+            f"② {fj}，{sfv or '细节更完整'}。\n\n"
+            f"③ 穿起来不心累，{persona_hint}。"
+        ),
+        "问题解决型：怕闷/怕显胖/怕普通 → 这件怎么解决": (
+            f"怕穿得闷：我更看面料和松量。\n\n"
+            f"这件的{mj}解决的是{uv}，体感会清爽很多。\n\n"
+            f"想摆脱「太普通」：用鞋包线条抬一下就好。"
+        ),
+        "试穿日记型：今天穿去哪 + 上身反馈": (
+            f"今天穿去{sc}，节奏很日常。\n\n"
+            f"上身反馈：{mj}最明显，{pd_short}。\n\n"
+            f"我会愿意多穿几次，搭配也不用想太复杂。"
+        ),
+        "细节拆解型：领口/肩线/腰线/面料": (
+            f"领口：更利落，不拖沓。\n\n"
+            f"肩线：干净，整体不垮。\n\n"
+            f"腰线：松量刚好，比例更舒服。\n\n"
+            f"面料：{uv}，{mj}的信息在这块最直观。"
+        ),
+        "搭配公式型：上装 + 下装 + 鞋包 + 场景": (
+            f"上装：突出{mj}。\n\n"
+            f"下装：直筒或垂感长裤，颜色别抢。\n\n"
+            f"鞋包：小白鞋/乐福 + 小包就够。\n\n"
+            f"场景：{sc}这样穿很稳。"
+        ),
+        "人群推荐型：通勤党/小个子/梨形/轻熟风": (
+            f"通勤党会爱它的省心，轻熟也能穿得很稳。\n\n"
+            f"{mj}的{uv}，对梨形/小个子也更友好。\n\n"
+            f"{persona_hint}；下装保持简洁更重要。"
+        ),
+        "双场景型：上班能穿，周末也能穿": (
+            f"上班我会穿得更克制，这件能压住场。\n\n"
+            f"周末换松一点下装，松弛感就出来了。\n\n"
+            f"关键还是{mj}：{pd_short}。"
+        ),
+        "一句话分段型：每段一句，像备忘录": (
+            f"体感：{uv}，贴肤不闷。\n\n"
+            f"版型：肩腰线条利落，松量刚好。\n\n"
+            f"搭配：下装简洁，鞋包干净。\n\n"
+            f"总结：{mj}是主线，{fj}补细节。"
+        ),
+        "轻 emoji 分段型：每段一个轻标记": (
+            f"一段写氛围：干净、松弛、显精神。\n\n"
+            f"一段写卖点转译：{mj}对应{uv}。\n\n"
+            f"一段写穿法：别复杂，{sc}就好。"
+        ),
+        "风格解释型：为什么有清冷感/松弛感/韩味": (
+            f"它的清冷感来自线条克制和颜色干净。\n\n"
+            f"松弛感来自松量与面料垂感，不是垮。\n\n"
+            f"想更「韩味」一点：下装保持直线条就好。"
+        ),
+        "体感优先型：舒服、透气、松量、不贴身": (
+            f"舒服是第一：贴肤不糙，日常更愿意穿。\n\n"
+            f"透气：走动久了也不闷。\n\n"
+            f"松量：不贴身但有型；{mj}的{uv}更直观。"
+        ),
+        "氛围优先型：颜色、风格、生活场景": (
+            f"颜色很耐看，不抢眼但显干净。\n\n"
+            f"风格偏克制日常，不做作。\n\n"
+            f"落到场景：{sc}穿它很顺；搭配别抢戏。"
+        ),
+        "轻测评型：优点 + 注意点 + 搭配建议": (
+            f"优点：{mj}，{uv}。\n\n"
+            f"注意点：别搭太花，容易抢戏。\n\n"
+            f"搭配建议：纯色下装 + 干净鞋包。"
+        ),
+        "种草结尾型：适合什么日子/什么人": (
+            f"这件的核心是{mj}：{uv}。\n\n"
+            f"中段写清体感与细节：{pd_short}。\n\n"
+            f"更适合想省心通勤、又想有点质感的日子。"
+        ),
+        "口语碎碎念型：更像导购本人随手分享": (
+            f"反正我最近常穿它，原因就是省心。\n\n"
+            f"{mj}不是喊口号，{uv}是能感受到的。\n\n"
+            f"我个人会配简单下装，{persona_hint}。"
+        ),
+    }
+    fallback = BODY_STRUCTURE_NAMES[0]
+    key = body_structure if body_structure in templates else fallback
+    return templates[key]
+
+
+def _inject_template_emoji(title: str, body: str, emoji_style: str, body_structure: str) -> tuple[str, str]:
+    """模板兜底：在允许集合内轻量插入，避免全空。"""
+    pool = list(ALLOWED_EMOJI_CHARS)
+    if not pool:
+        return title, body
+    if emoji_style == "title_only" and not any(c in ALLOWED_EMOJI_CHARS for c in title):
+        title = _limit((title + pool[1]).strip(), 28)
+    if emoji_style in ("body_light", "section_marker", "soft_xhs") and not any(
+        c in ALLOWED_EMOJI_CHARS for c in body
+    ):
+        prefix = pool[2] + " "
+        parts = [p.strip() for p in body.split("\n\n") if p.strip()]
+        if parts:
+            parts[0] = prefix + parts[0]
+            body = "\n\n".join(parts)
+    if emoji_style == "section_marker" and "\n\n" in body:
+        parts = [p.strip() for p in body.split("\n\n") if p.strip()]
+        if len(parts) >= 2 and pool:
+            parts[1] = pool[4] + " " + parts[1]
+            body = "\n\n".join(parts)
+    if "轻 emoji 分段型" in body_structure and emoji_style != "none":
+        if pool and pool[0] not in body:
+            body = pool[0] + " " + body.lstrip()
+    return title, body
 
 
 def build_llm_prompt(
@@ -269,11 +533,17 @@ def build_llm_prompt(
     plan: RoutePlan,
     *,
     assigned_title_type: str,
+    assigned_body_structure: str,
+    assigned_emoji_style: str,
     title_diversity_hint: str = "",
+    body_diversity_hint: str = "",
 ) -> str:
     primary = _point(points, plan.primary_point_index)
     secondary = _point(points, plan.secondary_point_index)
     type_examples = examples_for_title_type(assigned_title_type)
+    body_spec = body_instruction(assigned_body_structure)
+    primary_name = _point_name(primary)
+    secondary_name = _point_name(secondary)
     payload = {
         "导购固定人设": _format_persona(persona),
         "城市": row.get("城市", ""),
@@ -285,54 +555,87 @@ def build_llm_prompt(
         "文案结构变量": plan.structure,
         "语气变量": plan.tone,
         "卖点路线": f"{plan.route_id}-{plan.route_name}",
+        "title_structure": assigned_title_type,
+        "body_structure": assigned_body_structure,
+        "emoji_style": assigned_emoji_style,
         "本次指定标题类型": assigned_title_type,
+        "正文结构说明": body_spec,
         "该类型参考句式": type_examples,
-        "全量标题类型仅作背景": TITLE_TYPES_ALL,
+        "全量标题结构类型": TITLE_TYPES_ALL,
+        "全量正文结构类型": BODY_STRUCTURE_NAMES,
         "禁写规则": FORBIDDEN_TERMS,
         "标题多样性提示": title_diversity_hint or "本批次多行生成，请保证标题句式彼此明显不同。",
+        "正文结构避让提示": body_diversity_hint or "本批次多行生成：请勿每篇都用「城市天气→卖点→搭配」同一叙事顺序。",
     }
     banned_titles = (
         "试穿后发现综合卖点、这件商品很适合日常、高级舒适百搭时尚单品、必入爆款推荐、闭眼冲的神仙单品、"
         "以及任何包含款号/SKU/DA 工号/导购姓名/门店编号的标题。"
     )
+    emoji_rules = (
+        "emoji 仅允许使用以下字符（最多 3 个，且不可代替卖点陈述）："
+        "🍃 🤍 ✨ 🧺 🪞 ☁️ 👟 👜 🌿。"
+        "禁止使用：🔥 💥 😍 😭 ‼️ 等夸张符号。"
+        f"本次 emoji_style={assigned_emoji_style}："
+        "none=全文不使用 emoji；title_only=仅标题最多 1 个 emoji；"
+        "body_light=正文最多 1～2 个 emoji、标题不用；section_marker=可在分段开头轻量点缀；"
+        "soft_xhs=标题或正文少量使用、合计不超过 3 个且标题最多 1 个。"
+    )
     return (
-        "你是资深小红书服饰种草内容编辑，不是电商详情页文案。"
+        LLM_XHS_INTRO_BLOCK
+        + "\n\n你是资深小红书服饰种草内容编辑。"
         "请把商品卖点转译成真实试穿感、生活场景和搭配建议。\n\n"
         "核心目标：标题和正文要像真实小红书服饰分享，真实、克制、有网感、有信息密度，不能像品牌官方广告。\n\n"
+        "【结构变量强制对齐】\n"
+        f"1. title_structure 必须与本次指定完全一致：{assigned_title_type}（与 JSON 字段 title_type 同一取值）。\n"
+        f"2. body_structure 必须与本次指定完全一致：{assigned_body_structure}（JSON 字段 body_structure 必须与之完全一致）。\n"
+        f"3. emoji_style 必须与本次指定完全一致：{assigned_emoji_style}（JSON 字段 emoji_style 必须与之完全一致）。\n"
+        "4. 正文必须按「正文结构说明」组织，且必须有自然分段：优先 2～4 段，段与段之间用换行符 \\n\\n 分隔；"
+        "禁止把所有内容挤成一段长文；每段 1～3 句。\n"
+        "5. 禁止通篇沿用「城市/天气/宏大场景开头 → 商品卖点体验 → 搭配建议」同一种顺序；请按本次 body_structure 指定的叙事顺序展开。\n"
+        "6. 正文目标 120～180 字（不含空白），最长不超过 300 字；不得写成电商详情页或硬广腔。\n"
+        "7. 禁止低质营销表达：必入、闭眼冲、爆款、神仙单品、绝绝子、YYDS 等。\n"
+        "8. 只能使用必买理由结构化结果中已有的卖点信息，不得编造材质、奖项或功效。\n"
+        "9. 人设信息只能软植入，不得生硬写身高、体重、尺码数字组合。\n\n"
+        f"{emoji_rules}\n\n"
         "【标题强制规则】\n"
-        f"1. 本次标题类型必须为：{assigned_title_type}（请严格按该类型的语感和角度写标题，不要套其它类型的习惯句式）。\n"
-        "2. 必须按该类型生成标题；可参考「该类型参考句式」的语气，但不得原样抄袭示例整句，需结合本次卖点改写。\n"
-        "3. 同批次内请避免与「常规电商标题」雷同；不要所有标题都使用同一种万能公式（例如不要条条都是「数字+emoji+单品词」）。\n"
+        f"1. 本次标题结构类型（title_structure）必须为：{assigned_title_type}（请严格按该类型的语感和角度写标题）。\n"
+        "2. 可参考「该类型参考句式」的语气，但不得原样抄袭示例整句，需结合本次卖点改写。\n"
+        "3. 同批次内请避免与「常规电商标题」雷同；不要所有标题都使用同一种万能公式。\n"
         "4. 标题中不得出现款号、SKU、DA 工号、导购姓名、门店编号等内部字段。\n"
         "5. 标题要像真实小红书用户分享，不像电商详情页主图标题。\n"
-        f"6. 标题长度控制在 14～26 字（汉字算一字）；JSON 字段 title_type 必须严格等于：{assigned_title_type}。\n"
-        "7. 禁止生成以下劣质或套路标题："
+        f"6. 标题长度控制在 12～28 字（汉字算一字）；JSON 字段 title_type 必须严格等于：{assigned_title_type}。\n"
+        "7. 标题如需 emoji，最多 1 个，且仅允许使用白名单字符；不是每条都必须有 emoji。\n"
+        "8. 禁止生成以下劣质或套路标题："
         f"{banned_titles}\n\n"
         f"{title_diversity_hint}\n\n"
+        f"{payload['正文结构避让提示']}\n\n"
         "导购人设使用规则：\n"
         "1. 导购人设只用于决定语气、关注点、试穿视角、尺码参考和搭配建议。\n"
         "2. 禁止在 title/body 中写导购姓名、DA 工号、导购 ID、门店编号、内部账号编号等内部管理字段。\n"
         "3. 城市、身材、常穿尺码、穿衣风格只能软植入，不能生硬罗列。\n"
         "4. 不要写“我身高 162cm，体重 48kg，穿 XS”这类句子；要写成“我这种小骨架穿也不会压个子”“上身不会很挑身材”。\n\n"
-        "正文要求：\n"
-        "1. 目标 120-180 字，最长不超过 300 字。\n"
-        "2. 必须包含：1 个使用场景、1 个主卖点、1 个上身感受、1 个搭配建议、1 个适合人群或购买建议。\n"
-        "3. 建议四句结构：场景/试穿感切入；主卖点转译为用户感受；补充版型/材质/设计或搭配；适合人群/试穿建议。\n"
-        "4. 不要堆砌原始卖点，要转成用户能感知的语言。\n"
-        "5. 卖点转译参考：匹马棉=摸起来更顺滑、质感比普通棉更细；宽松版型=不贴身、日常更松弛；撞色丝巾领=领口更精致，不像普通基础款。\n\n"
+        "正文内容要求：\n"
+        "1. 必须包含：1 个使用场景、1 个主卖点、1 个上身感受、1 个搭配建议、1 个适合人群或轻建议。\n"
+        "2. 不要堆砌原始卖点，要转成用户能感知的语言。\n"
+        "3. 卖点转译参考：匹马棉=摸起来更顺滑、质感比普通棉更细；宽松版型=不贴身、日常更松弛；撞色丝巾领=领口更精致，不像普通基础款。\n\n"
         "语气要求：\n"
         "素人真实型像试完后的反馈；导购专业型强调版型、材质、搭配建议；闺蜜推荐型像给朋友建议但不嗲；理性测评型克制说明优点和适合人群。\n\n"
         "禁写规则：不得出现价格、库存、联系方式、微信、电话、全网最低、必买、闭眼入、绝绝子、YYDS、夸张承诺、导购姓名、DA 工号、门店编号、内部账号 ID。\n\n"
         "只能输出合法 JSON，不要输出 Markdown、解释、代码块或额外文字。输出格式必须是：\n"
         "{"
-        '"title":"14到26字小红书标题",'
-        '"body":"120到300字正文",'
+        '"title":"12到28字小红书标题",'
+        r'"body":"正文必须用\n\n分段，120到180字为主，最长300字",'
         '"content_angle":"内容角度，例如通勤试穿/材质质感/版型包容/搭配建议",'
         f'"title_type":"{assigned_title_type}",'
+        f'"title_structure":"{assigned_title_type}",'
+        f'"body_structure":"{assigned_body_structure}",'
+        f'"emoji_style":"{assigned_emoji_style}",'
+        f'"main_selling_point":{json.dumps(primary_name, ensure_ascii=False)},'
         '"used_selling_points":["主卖点","辅卖点"],'
         '"persona_usage":"说明人设如何影响语气，但不要出现姓名和工号",'
         '"xhs_quality_reason":"一句话说明为什么像小红书"'
         "}\n\n"
+        "若某一字段暂无把握，也请输出键名；main_selling_point 请用本次主卖点名称的简洁说法，不得编造。\n\n"
         "输入信息：\n"
         f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
@@ -408,7 +711,7 @@ def _load_llm_config() -> dict[str, str | float | None]:
 
 
 def _body_char_count(text: str) -> int:
-    return len(re.sub(r"\s+", "", text))
+    return _compact_body_len(text)
 
 
 def _contains_any(text: str, keywords: list[str]) -> bool:
@@ -483,7 +786,7 @@ def evaluate_copy_quality(
 
     return {
         "body_char_count": body_count,
-        "is_content_short": body_count < 100,
+        "is_content_short": body_count < 115,
         "is_selling_point_weak": not _has_primary_point(final_text, primary),
         "is_missing_scene": not _contains_any(final_text, scene_keywords),
         "is_missing_styling_suggestion": not _contains_any(final_text, STYLING_KEYWORDS),
@@ -522,11 +825,13 @@ def generate_copy_template(
     cache_hit: bool | None = None,
     *,
     assigned_title_type: str | None = None,
+    assigned_body_structure: str | None = None,
+    assigned_emoji_style: str | None = None,
     title_diversity_hint: str = "",
+    body_diversity_hint: str = "",
     batch_row_index: int = 0,
     title_type_repeat_index: int = 1,
 ) -> GeneratedCopy:
-    sku = str(row.get("款号", "")).strip() or "这件单品"
     city = str(row.get("城市", "")).strip() or persona.city or "日常"
     primary = _point(points, plan.primary_point_index)
     secondary = _point(points, plan.secondary_point_index)
@@ -535,42 +840,38 @@ def generate_copy_template(
     persona_hint = "我这种小骨架穿也不会压个子" if "小个子" in persona.style or persona.size in {"XS/S", "XS", "S"} else "上身不会很挑身材"
 
     at = assigned_title_type or _default_title_type(plan)
-    row_key = f"{row.get('款号', '')}|{persona.guide_id}|{plan.route_id}|{primary_name}"
-
-    route_bodies = {
-        "A": (
-            f"{sku}这一版我会先看{primary_name}：{primary['用户价值']}。"
-            f"再加上{secondary_name}，整体不会只停留在好看，穿到{plan.scene}也更稳。"
-            f"按{persona.style}的思路，下面配利落下装就很完整。"
-        ),
-        "B": (
-            f"{city}最近这种{plan.scene}，我会更在意衣服是不是省心。"
-            f"{sku}的{primary_name}解决的是{primary['用户价值']}，{secondary_name}又把细节补足。"
-            f"不是很用力的款，但上身会显得干净有章法。"
-        ),
-        "C": (
-            f"试穿这件{sku}，最明显的是{primary_name}。"
-            f"{primary['卖点描述'] or primary['用户价值']}，配合{secondary_name}，日常穿起来更有松弛感。"
-            f"{persona_hint}，适合喜欢{persona.style}的人参考。"
-        ),
-        "D": (
-            f"这件{sku}可以走一套很省心的搭配：上半身突出{primary_name}，下装保持简洁。"
-            f"{primary['用户价值']}是主线，{secondary_name}负责增加层次。"
-            f"去{plan.scene}不用想太多，也能保持得体。"
-        ),
-        "E": (
-            f"我会把{sku}的重点放在{primary_name}这个细节上。"
-            f"它带来的感受是{primary['用户价值']}，不是一眼很吵的设计。"
-            f"加上{secondary_name}，整件衣服更适合做衣橱里的高频款。"
-        ),
-    }
+    bs = assigned_body_structure or BODY_STRUCTURE_NAMES[0]
+    es = assigned_emoji_style or "none"
+    row_key = f"{row.get('款号', '')}|{persona.guide_id}|{plan.route_id}|{primary_name}|{batch_row_index}"
 
     llm_prompt = build_llm_prompt(
-        row, persona, points, plan, assigned_title_type=at, title_diversity_hint=title_diversity_hint
+        row,
+        persona,
+        points,
+        plan,
+        assigned_title_type=at,
+        assigned_body_structure=bs,
+        assigned_emoji_style=es,
+        title_diversity_hint=title_diversity_hint,
+        body_diversity_hint=body_diversity_hint,
     )
     title_pick = pick_template_title(at, row_key, primary_name, batch_row_index, title_type_repeat_index)
-    title = _limit(sanitize_output_text(title_pick, row, persona), 26)
-    body = _limit(sanitize_output_text(route_bodies.get(plan.route_id, route_bodies["A"]), row, persona), 300)
+    title_raw = sanitize_output_text(title_pick, row, persona)
+    title = _limit(title_raw, 28)
+
+    body_raw = _template_body_variants(
+        bs,
+        scene=plan.scene,
+        city=city,
+        primary=primary,
+        secondary=secondary,
+        persona_hint=persona_hint,
+    )
+    body_mid = sanitize_body_output_text(body_raw, row, persona)
+    title, body_mid = _inject_template_emoji(title, body_mid, es, bs)
+    title, body_mid = apply_emoji_style(title, body_mid, es)
+    body = _limit_body_compact(body_mid, 220)
+
     quality = evaluate_copy_quality(title, body, row, persona, primary, plan)
 
     return GeneratedCopy(
@@ -583,9 +884,13 @@ def generate_copy_template(
         llm_error=llm_error,
         used_primary_point=primary_name,
         used_secondary_point=secondary_name,
+        main_selling_point=primary_name,
         style_reason=f"贴合{persona.style}与{persona.tone}",
         content_angle=_default_content_angle(plan, primary),
         title_type=at,
+        title_structure=at,
+        body_structure=bs,
+        emoji_style=es,
         persona_usage=f"以{persona.tone}表达，关注{persona.content_angle}",
         xhs_quality_reason="用试穿场景、上身感和搭配建议组织内容",
         cache_hit=cache_hit,
@@ -634,7 +939,9 @@ def _generated_copy_from_llm_raw(
     *,
     cache_hit: bool,
     canonical_title_type: str | None = None,
-    body_max_len: int = 300,
+    canonical_body_structure: str | None = None,
+    canonical_emoji_style: str | None = None,
+    body_max_compact: int = 300,
 ) -> GeneratedCopy:
     primary = _point(points, plan.primary_point_index)
     secondary = _point(points, plan.secondary_point_index)
@@ -644,12 +951,31 @@ def _generated_copy_from_llm_raw(
 
     raw_title = str(data.get("title", ""))
     raw_body = str(data.get("body", ""))
-    title = _limit(sanitize_output_text(raw_title, row, persona), 26)
-    body = _limit(sanitize_output_text(raw_body, row, persona), body_max_len)
+    title_san = sanitize_output_text(raw_title, row, persona)
+    body_san = sanitize_body_output_text(raw_body, row, persona)
+    p_bs = str(data.get("body_structure", "")).strip()
+    body_structure = (
+        p_bs if p_bs in BODY_STRUCTURE_NAMES else (canonical_body_structure or BODY_STRUCTURE_NAMES[0])
+    )
+    p_es = str(data.get("emoji_style", "")).strip()
+    emoji_style = p_es if p_es in EMOJI_STYLE_KEYS else (canonical_emoji_style or "none")
+    parsed_type = str(data.get("title_type", "")).strip() or _default_title_type(plan)
+    title_type = canonical_title_type if canonical_title_type else parsed_type
+    ts_raw = str(data.get("title_structure", "")).strip() or parsed_type
+    title_structure = ts_raw if ts_raw in TITLE_TYPES_ALL else title_type
+    title, body = apply_emoji_style(title_san, body_san, emoji_style)
+    title = _limit(title, 28)
+    body = _limit_body_compact(body, body_max_compact)
     if not title or not body:
         raise ValueError("模型 JSON 缺少 title 或 body。")
 
     used_primary, used_secondary = _normalize_used_points(data, primary_name, secondary_name)
+    msp_raw = str(data.get("main_selling_point", "")).strip()
+    main_sp = (
+        _limit(sanitize_output_text(msp_raw, row, persona), 40)
+        if msp_raw
+        else used_primary
+    )
     persona_usage = _limit(
         sanitize_output_text(str(data.get("persona_usage") or data.get("style_reason", "")), row, persona),
         50,
@@ -658,8 +984,6 @@ def _generated_copy_from_llm_raw(
         sanitize_output_text(str(data.get("content_angle", "")), row, persona),
         30,
     ) or _default_content_angle(plan, primary)
-    parsed_type = str(data.get("title_type", "")).strip() or _default_title_type(plan)
-    title_type = canonical_title_type if canonical_title_type else parsed_type
     xhs_quality_reason = _limit(
         sanitize_output_text(str(data.get("xhs_quality_reason", "")), row, persona),
         60,
@@ -685,9 +1009,13 @@ def _generated_copy_from_llm_raw(
         llm_error="",
         used_primary_point=used_primary,
         used_secondary_point=used_secondary,
+        main_selling_point=main_sp,
         style_reason=persona_usage,
         content_angle=content_angle,
         title_type=title_type,
+        title_structure=title_structure,
+        body_structure=body_structure,
+        emoji_style=emoji_style,
         persona_usage=persona_usage,
         xhs_quality_reason=xhs_quality_reason,
         raw_llm_response=raw_content,
@@ -734,15 +1062,22 @@ def build_rewrite_llm_prompt(
     old_body: str,
     trigger_reason: str,
     assignment: RewriteRouteAssignment,
+    rewrite_body_structure: str,
+    rewrite_emoji_style: str,
 ) -> str:
     primary = _point(points, plan.primary_point_index)
     secondary = _point(points, plan.secondary_point_index)
+    primary_name = _point_name(primary)
     type_examples = examples_for_title_type(assignment.title_type)
+    body_spec = body_instruction(rewrite_body_structure)
     payload = {
         "任务": "定向重写：与其它稿过于接近或质量不达标，在保留商品事实前提下整体换表达。",
         "触发原因": trigger_reason,
         "原稿禁止照搬": {"原标题": old_title, "原正文": old_body},
         "新标题类型": assignment.title_type,
+        "新正文结构类型": rewrite_body_structure,
+        "新正文结构说明": body_spec,
+        "新 emoji 策略": rewrite_emoji_style,
         "新标题表达提示": assignment.title_expression_hint or "按新类型语气换句式和切入角。",
         "路线改写策略说明": assignment.rewrite_reason,
         "导购固定人设": _format_persona(persona),
@@ -760,20 +1095,29 @@ def build_rewrite_llm_prompt(
     return (
         "你是小红书服饰种草编辑，正在进行「定向重写」。请严格使用下方 JSON 中的【新】变量组合，"
         "不得回到原标题/原正文的句子结构与顺序。\n\n"
+        f"{LLM_REWRITE_STYLE_ALIGN}\n\n"
         "硬规则：\n"
-        f"1. 本次标题类型必须为：{assignment.title_type}（JSON 字段 title_type 必须与之完全一致）。\n"
-        "2. 标题长度 14～26 字；正文长度 120～180 字（信息密度优先，避免空洞堆砌）。\n"
-        "3. 只写结构化卖点里已有的信息，禁止虚构材质、功能、奖项或效果承诺。\n"
-        "4. 标题与正文禁止出现：款号、SKU、DA 工号、导购姓名、门店编号、价格、库存、联系方式。\n"
-        "5. 禁止劣质标题与电商腔：试穿后发现综合卖点、必入爆款、闭眼冲、神仙单品、高级舒适百搭时尚单品等。\n"
-        "6. 正文须含：至少 1 个生活场景、1 个上身感受、1 条搭配建议；语气贴合「新语气变量」。\n"
-        "7. 不得复用原稿标题句式；正文不得大段复用原稿连续短语（请换切入顺序与具体措辞）。\n\n"
+        f"1. 本次标题类型必须为：{assignment.title_type}（JSON 字段 title_type / title_structure 必须与之完全一致）。\n"
+        f"2. 本次正文结构类型必须为：{rewrite_body_structure}（JSON 字段 body_structure 必须与之完全一致）。\n"
+        f"3. 本次 emoji_style 必须为：{rewrite_emoji_style}（JSON 字段 emoji_style 必须与之完全一致）。\n"
+        "4. 标题长度 12～28 字；正文目标 120～180 字（去空白计），信息密度优先。\n"
+        "5. 正文必须用 \\n\\n 分成 2～4 个自然段，禁止单段挤满全文。\n"
+        "6. 只写结构化卖点里已有的信息，禁止虚构材质、功能、奖项或效果承诺。\n"
+        "7. 标题与正文禁止出现：款号、SKU、DA 工号、导购姓名、导购 ID、门店编号、价格、库存、联系方式。\n"
+        "8. 禁止劣质标题与电商腔：试穿后发现综合卖点、必入爆款、闭眼冲、神仙单品、高级舒适百搭时尚单品等。\n"
+        "9. 正文须含：至少 1 个生活场景、1 个上身感受、1 条搭配建议；语气贴合「新语气变量」。\n"
+        "10. emoji 仅允许：🍃 🤍 ✨ 🧺 🪞 ☁️ 👟 👜 🌿；禁止 🔥 💥 😍 😭 ‼️；全文最多 3 个，标题最多 1 个。\n"
+        "11. 不得复用原稿标题句式；正文不得大段复用原稿连续短语（请换切入顺序与具体措辞）。\n\n"
         "只输出合法 JSON，格式：\n"
         "{"
         '"title":"",'
-        '"body":"",'
+        r'"body":"须含\n\n分段",'
         '"content_angle":"",'
         f'"title_type":"{assignment.title_type}",'
+        f'"title_structure":"{assignment.title_type}",'
+        f'"body_structure":"{rewrite_body_structure}",'
+        f'"emoji_style":"{rewrite_emoji_style}",'
+        f'"main_selling_point":{json.dumps(primary_name, ensure_ascii=False)},'
         '"used_selling_points":["主卖点名","辅卖点名"],'
         '"persona_usage":"",'
         '"xhs_quality_reason":""'
@@ -795,7 +1139,15 @@ def rewrite_copy_llm(
     use_cache: bool = True,
     cache_dir: Path | None = None,
     llm_perf: LLMPerfCounters | None = None,
+    rewrite_body_structure: str | None = None,
+    rewrite_emoji_style: str | None = None,
 ) -> GeneratedCopy:
+    rbs = (rewrite_body_structure or str(row.get("正文结构类型", "")) or "").strip()
+    if rbs not in BODY_STRUCTURE_NAMES:
+        rbs = BODY_STRUCTURE_NAMES[0]
+    res = (rewrite_emoji_style or str(row.get("emoji使用方式", "")) or "none").strip()
+    if res not in EMOJI_STYLE_KEYS:
+        res = "none"
     prompt = build_rewrite_llm_prompt(
         row,
         persona,
@@ -805,6 +1157,8 @@ def rewrite_copy_llm(
         old_body=old_body,
         trigger_reason=trigger_reason,
         assignment=assignment,
+        rewrite_body_structure=rbs,
+        rewrite_emoji_style=res,
     )
     try:
         config = _load_llm_config()
@@ -839,7 +1193,9 @@ def rewrite_copy_llm(
                         cached,
                         cache_hit=True,
                         canonical_title_type=assignment.title_type,
-                        body_max_len=180,
+                        canonical_body_structure=rbs,
+                        canonical_emoji_style=res,
+                        body_max_compact=180,
                     )
                     if llm_perf is not None:
                         llm_perf.record_rewrite_cache_hit()
@@ -886,7 +1242,9 @@ def rewrite_copy_llm(
             raw_content,
             cache_hit=False,
             canonical_title_type=assignment.title_type,
-            body_max_len=180,
+            canonical_body_structure=rbs,
+            canonical_emoji_style=res,
+            body_max_compact=180,
         )
         if use_cache:
             write_cached_raw(rw_dir, key, model, raw_content)
@@ -902,6 +1260,10 @@ def rewrite_copy_llm(
             llm_error=str(exc),
             cache_hit=False,
             title_type=assignment.title_type,
+            title_structure=assignment.title_type,
+            body_structure=rbs,
+            emoji_style=res,
+            main_selling_point=_point_name(_point(points, plan.primary_point_index)),
             used_primary_point=_point_name(_point(points, plan.primary_point_index)),
             used_secondary_point=_point_name(_point(points, plan.secondary_point_index)),
             style_reason="",
@@ -930,11 +1292,18 @@ def generate_copy_llm(
     cache_dir: Path | None = None,
     llm_perf: LLMPerfCounters | None = None,
     assigned_title_type: str | None = None,
+    assigned_body_structure: str | None = None,
+    assigned_emoji_style: str | None = None,
     title_diversity_hint: str = "",
+    body_diversity_hint: str = "",
     batch_row_index: int = 0,
     title_type_repeat_index: int = 1,
 ) -> GeneratedCopy:
     assigned = assigned_title_type or _default_title_type(plan)
+    bs = assigned_body_structure or BODY_STRUCTURE_NAMES[0]
+    es = assigned_emoji_style or "none"
+    if es not in EMOJI_STYLE_KEYS:
+        es = "none"
     slot_hint = (
         f"{title_diversity_hint}\n"
         f"（本行在批次中的序号：第 {batch_row_index + 1} 条；"
@@ -946,7 +1315,10 @@ def generate_copy_llm(
         points,
         plan,
         assigned_title_type=assigned,
+        assigned_body_structure=bs,
+        assigned_emoji_style=es,
         title_diversity_hint=slot_hint,
+        body_diversity_hint=body_diversity_hint,
     )
 
     try:
@@ -969,6 +1341,8 @@ def generate_copy_llm(
                         cached,
                         cache_hit=True,
                         canonical_title_type=assigned,
+                        canonical_body_structure=bs,
+                        canonical_emoji_style=es,
                     )
                     if llm_perf is not None:
                         llm_perf.record_gen_cache_hit()
@@ -1020,6 +1394,8 @@ def generate_copy_llm(
             raw_content,
             cache_hit=False,
             canonical_title_type=assigned,
+            canonical_body_structure=bs,
+            canonical_emoji_style=es,
         )
         if use_cache:
             key = cache_key(model, prompt)
@@ -1037,7 +1413,10 @@ def generate_copy_llm(
             llm_error=str(exc),
             cache_hit=False,
             assigned_title_type=assigned,
+            assigned_body_structure=bs,
+            assigned_emoji_style=es,
             title_diversity_hint=title_diversity_hint,
+            body_diversity_hint=body_diversity_hint,
             batch_row_index=batch_row_index,
             title_type_repeat_index=title_type_repeat_index,
         )
@@ -1055,7 +1434,10 @@ def generate_copy(
     llm_cache_dir: Path | None = None,
     llm_perf: LLMPerfCounters | None = None,
     assigned_title_type: str | None = None,
+    assigned_body_structure: str | None = None,
+    assigned_emoji_style: str | None = None,
     title_diversity_hint: str = "",
+    body_diversity_hint: str = "",
     batch_row_index: int = 0,
     title_type_repeat_index: int = 1,
 ) -> GeneratedCopy:
@@ -1069,7 +1451,10 @@ def generate_copy(
             cache_dir=llm_cache_dir,
             llm_perf=llm_perf,
             assigned_title_type=assigned_title_type,
+            assigned_body_structure=assigned_body_structure,
+            assigned_emoji_style=assigned_emoji_style,
             title_diversity_hint=title_diversity_hint,
+            body_diversity_hint=body_diversity_hint,
             batch_row_index=batch_row_index,
             title_type_repeat_index=title_type_repeat_index,
         )
@@ -1080,7 +1465,10 @@ def generate_copy(
         points,
         plan,
         assigned_title_type=assigned_title_type,
+        assigned_body_structure=assigned_body_structure,
+        assigned_emoji_style=assigned_emoji_style,
         title_diversity_hint=title_diversity_hint,
+        body_diversity_hint=body_diversity_hint,
         batch_row_index=batch_row_index,
         title_type_repeat_index=title_type_repeat_index,
     )

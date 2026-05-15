@@ -20,12 +20,32 @@ from src.title_diversity import (
     distinct_title_types_count,
     title_type_max_share,
 )
+from src.copy_structure_diversity import assign_body_structures_for_batch, assign_emoji_styles_for_batch
 from src.rewrite_pipeline import (
     apply_directed_rewrites,
     build_suggest_optimization_notes,
     ensure_rewrite_columns,
     finalize_pass_series,
 )
+
+
+def _ensure_structure_audit_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """保证导出 CSV 中结构类验收列存在。"""
+    out = df.copy()
+    for col in (
+        "标题结构类型",
+        "正文结构类型",
+        "emoji使用方式",
+        "主卖点",
+        "内容角度",
+        "语气变量",
+    ):
+        if col not in out.columns:
+            out[col] = ""
+    if "主卖点" in out.columns and "使用主卖点" in out.columns:
+        m = out["主卖点"].astype(str).str.strip().eq("") | out["主卖点"].isna()
+        out.loc[m, "主卖点"] = out.loc[m, "使用主卖点"].astype(str)
+    return out
 
 
 def _resolve_cache_dir(llm_cache_dir: str | Path | None) -> Path | None:
@@ -41,6 +61,13 @@ def _title_diversity_hint(batch_index: int, title_plan: list[str]) -> str:
     return f"本批次前序行已用标题类型（供避让，勿机械照抄句式）：{pre}。请勿与上一条标题首六字相同。"
 
 
+def _body_structure_hint(batch_index: int, body_plan: list[str]) -> str:
+    if batch_index <= 0:
+        return "本批次多行：避免每条正文都用「城市/天气/宏大场景→卖点→搭配」同一叙事顺序；按本次 body_structure 换切入角度。"
+    pre = "；".join(body_plan[:batch_index])
+    return f"本批次前序行已用正文结构（供叙事避让，仍须严格满足本条 body_structure）：{pre}。"
+
+
 def _process_one_row(
     zero_index: int,
     row_dict: dict[str, Any],
@@ -51,7 +78,10 @@ def _process_one_row(
     llm_cache_dir: Path | None,
     llm_perf: LLMPerfCounters | None,
     assigned_title_type: str,
+    assigned_body_structure: str,
+    assigned_emoji_style: str,
     title_diversity_hint: str,
+    body_diversity_hint: str,
     title_type_repeat_index: int,
 ) -> tuple[int, dict[str, Any]]:
     row_number = zero_index + 1
@@ -79,7 +109,10 @@ def _process_one_row(
         llm_cache_dir=llm_cache_dir,
         llm_perf=llm_perf,
         assigned_title_type=assigned_title_type,
+        assigned_body_structure=assigned_body_structure,
+        assigned_emoji_style=assigned_emoji_style,
         title_diversity_hint=title_diversity_hint,
+        body_diversity_hint=body_diversity_hint,
         batch_row_index=zero_index,
         title_type_repeat_index=title_type_repeat_index,
     )
@@ -181,6 +214,8 @@ def process_dataframe(
 
     row_keys = [f"{rd.get('款号', '')}|{i}" for i, rd in tasks]
     title_plan = assign_title_types_for_batch(len(tasks), row_keys)
+    body_plan = assign_body_structures_for_batch(len(tasks), row_keys)
+    emoji_plan = assign_emoji_styles_for_batch(len(tasks), row_keys)
     type_repeat_counts: dict[str, int] = {}
     title_type_repeat_ordinals: list[int] = []
     for tt in title_plan:
@@ -198,7 +233,10 @@ def process_dataframe(
                 llm_cache_dir=cache_path,
                 llm_perf=llm_perf,
                 assigned_title_type=title_plan[i],
+                assigned_body_structure=body_plan[i],
+                assigned_emoji_style=emoji_plan[i],
                 title_diversity_hint=_title_diversity_hint(i, title_plan),
+                body_diversity_hint=_body_structure_hint(i, body_plan),
                 title_type_repeat_index=title_type_repeat_ordinals[i],
             )
             for i, rd in tasks
@@ -216,7 +254,10 @@ def process_dataframe(
                     llm_cache_dir=cache_path,
                     llm_perf=llm_perf,
                     assigned_title_type=title_plan[i],
+                    assigned_body_structure=body_plan[i],
+                    assigned_emoji_style=emoji_plan[i],
                     title_diversity_hint=_title_diversity_hint(i, title_plan),
+                    body_diversity_hint=_body_structure_hint(i, body_plan),
                     title_type_repeat_index=title_type_repeat_ordinals[i],
                 )
                 for i, rd in tasks
@@ -297,7 +338,7 @@ def process_dataframe(
             rewrite_trigger_rate=rw_rate,
             rewrite_max_workers_used=int(rw_stats.get("rewrite_workers_used", 0)),
         )
-    return out
+    return _ensure_structure_audit_columns(out)
 
 
 def calculate_metrics(result_df: pd.DataFrame) -> dict[str, Any]:

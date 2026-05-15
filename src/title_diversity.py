@@ -1,60 +1,78 @@
 from __future__ import annotations
 
+"""标题结构池与模板参考句式。
+
+结构名称全集 `TITLE_TYPES_ALL` 用于批内分配与 LLM prompt；策略说明见 `PROMPT_STRATEGY.md`，
+与正文池、emoji 策略共同的 LLM 导语见 `src/prompt_rules.py`。
+"""
+
 import hashlib
 import re
 from typing import Any
 
 import pandas as pd
 
-# 12 类标题方向（名称与示例句式，不含款号/SKU）
+# 15 类标题结构（名称与参考句式；禁止写入款号/SKU）
 TITLE_DIVERSITY_LIBRARY: list[dict[str, Any]] = [
     {
+        "name": "今日人设型",
+        "templates": ["今天走清爽通勤人设", "想扮成不费力的松弛姐姐", "今日设定：干净利落的上班族"],
+    },
+    {
         "name": "场景切入型",
-        "templates": ["上班通勤这样穿真的省心", "早晚温差大可以这样搭", "周末出门想轻松一点可以看这套"],
+        "templates": ["通勤开会穿它，真的省心很多", "周末出门想轻松一点可以看这套", "空调房里穿这件刚刚好"],
     },
     {
         "name": "试穿反馈型",
-        "templates": ["这件上身比想象中更有型", "试完发现细节真的挺加分", "上身之后才知道它不是普通基础款"],
+        "templates": ["试完才知道，这件不只是基础款", "上身之后才发现细节挺加分", "试穿一圈，这件我会多留意"],
     },
     {
         "name": "反差型",
-        "templates": ["看着基础，上身其实很有细节", "以为会普通，结果还挺好搭", "不是很张扬，但越看越耐穿"],
-    },
-    {
-        "name": "卖点直给型",
-        "templates": ["喜欢宽松不塌的版型可以看这件", "想要清爽又有细节的白 T 可以试试", "这类不贴身的版型真的更适合日常"],
-    },
-    {
-        "name": "人群推荐型",
-        "templates": ["小个子也能穿得很利落", "喜欢松弛感穿搭的可以参考", "上班不想穿太正式的人可以看看"],
-    },
-    {
-        "name": "搭配建议型",
-        "templates": ["白 T 和短裤这样搭真的很稳", "这件配宽松长裤会更有街头感", "想穿得干净一点可以这样组合"],
-    },
-    {
-        "name": "材质感受型",
-        "templates": ["这件摸起来比普通棉更细一点", "夏天想要舒服一点可以看这种面料", "贴身穿也不会觉得粗糙的一件"],
-    },
-    {
-        "name": "版型体验型",
-        "templates": ["不贴身但也不显拖沓的版型", "肩线和衣身空间都刚刚好", "想要松弛但不邋遢可以试试"],
-    },
-    {
-        "name": "设计细节型",
-        "templates": ["小标细节让基础款没那么无聊", "领口这个细节真的挺提气质", "低调但有存在感的一件"],
+        "templates": ["看着很简单，上身细节其实不少", "以为会普通，结果还挺耐看", "不是很张扬，但越看越顺眼"],
     },
     {
         "name": "情绪种草型",
-        "templates": ["这套有种干净又放松的感觉", "最近很喜欢这种不费力的穿法", "简单但很舒服的日常搭配"],
+        "templates": ["最近很爱这种不费力的干净感", "这套有种放松但不邋遢的气质", "简单但很舒服的日常向"],
+    },
+    {
+        "name": "审美标签型",
+        "templates": ["偏清冷挂的一件", "有点韩系的松弛感", "轻熟里很耐看的那类"],
     },
     {
         "name": "问题解决型",
-        "templates": ["不知道通勤穿什么可以先看这套", "想穿得舒服又不随便可以这样选", "基础款怕无聊就看这种小细节"],
+        "templates": ["夏天想穿得清爽又不单薄，可以看这件", "通勤想省心又不想太随便，这套很合适", "早晚温差大的时候，这样穿更稳"],
     },
     {
-        "name": "清单/重点型",
-        "templates": ["这件主要看这 3 个细节", "日常好穿的原因我总结了几点", "适合通勤的点主要在这里"],
+        "name": "细节放大型",
+        "templates": ["这个领口细节，比想象中更显精神", "腰线这里做得挺克制，但很提比例", "小标细节让基础款没那么无聊"],
+    },
+    {
+        "name": "人群推荐型",
+        "templates": ["小骨架穿这类版型真的很友好", "梨形身材也可以试试这种松量", "轻熟通勤党会很爱这种稳"],
+    },
+    {
+        "name": "搭配建议型",
+        "templates": ["白 T 配西裤，通勤也能很松弛", "这件配宽松长裤会更有街头感", "想穿得干净一点可以这样组合"],
+    },
+    {
+        "name": "轻清单型",
+        "templates": ["这件我主要看中 3 个点", "日常好穿的原因我总结了几点", "适合通勤的点主要在这里"],
+    },
+    {
+        "name": "口语碎碎念型",
+        "templates": ["这件我会留，原因挺简单", "反正我最近常穿它", "说实话这件上身比预期好"],
+    },
+    {
+        "name": "emoji 轻种草型",
+        "templates": ["这套通勤感，真的很稳 🍃", "干净清爽的一件 🤍", "日常穿搭里它很加分 ✨"],
+    },
+    {
+        "name": "对比判断型",
+        "templates": ["比普通基础款更耐看的地方在这里", "和同类型比，这件胜在细节", "看起来差不多，上身差别还挺明显"],
+    },
+    {
+        "name": "氛围感型",
+        "templates": ["很有夏天空气感的一件", "穿上整体氛围会更干净", "低调但氛围很对的一件"],
     },
 ]
 
@@ -67,6 +85,10 @@ LOW_QUALITY_TITLE_PHRASES = [
     "必入爆款推荐",
     "闭眼冲的神仙单品",
     "闭眼入",
+    "必入",
+    "闭眼冲",
+    "爆款",
+    "神仙单品",
     "绝绝子",
     "YYDS",
     "yyds",
@@ -78,10 +100,6 @@ def _stable_int(text: str) -> int:
 
 
 def assign_title_types_for_batch(n: int, row_keys: list[str]) -> list[str]:
-    """
-    为批内每一行分配标题类型：轮换 + 哈希打散，并尽量避免与上一条相同。
-    row_keys 建议含行索引与款号等，保证不同批次有变化。
-    """
     names = TITLE_TYPES_ALL[:]
     if n <= 0:
         return []
@@ -119,7 +137,6 @@ def pick_template_title(
     batch_row_index: int = 0,
     type_repeat_index: int = 1,
 ) -> str:
-    """模板用：从该类型示例中选一条，绝不写入款号/SKU；用轻量后缀拉开同句重复。"""
     examples = examples_for_title_type(title_type)
     idx = _stable_int(f"{type_repeat_index}|{batch_row_index}|{row_key}|{title_type}|{primary_hint}") % len(examples)
     base = examples[idx]
@@ -136,11 +153,23 @@ def pick_template_title(
         "｜显瘦思路",
         "｜不费脑",
         "｜日常向",
+        "｜轻熟向",
+        "｜干净感",
+        "｜利落感",
+        "｜叠穿向",
     ]
     rk = _stable_int(f"{row_key}|{title_type}|template-flavor")
     fl = flavors[(type_repeat_index * 7 + batch_row_index * 3 + rk) % len(flavors)]
+    tail = ["", "·实穿", "·通勤", "·周末", "·清爽", "·松弛", "·利落", "·耐看", "·质感"]
+    suf = tail[(rk + batch_row_index * 5 + type_repeat_index * 11) % len(tail)]
+    candidate = base + fl + suf
+    if len(candidate) <= 28:
+        return candidate
     candidate = base + fl
-    if len(candidate) <= 26:
+    if len(candidate) <= 28:
+        return candidate
+    candidate = base + suf
+    if len(candidate) <= 28:
         return candidate
     return base
 
@@ -159,7 +188,6 @@ def distinct_title_types_count(df: pd.DataFrame, col: str = "标题类型") -> i
 
 
 def append_title_diversity_audit(df: pd.DataFrame, title_col: str = "生成标题", type_col: str = "标题类型") -> pd.DataFrame:
-    """批内：完全相同标题、开头 6 字相同（跨行）。可安全重复调用。"""
     out = df.copy()
     for c in ("标题是否重复", "标题句式是否相似"):
         if c in out.columns:

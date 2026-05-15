@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+"""卖点路线、场景/结构/语气变量与（重写时的）路线再分配。
+
+不负责拼接 LLM 全文；小红书笔记风格与禁写规则见 `PROMPT_STRATEGY.md` 与 `src/prompt_rules.py`。
+"""
+
 import hashlib
 from dataclasses import dataclass, replace
 

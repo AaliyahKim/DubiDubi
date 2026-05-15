@@ -22,11 +22,8 @@ from src.llm_perf import LLMPerfCounters
 from src.persona import assign_persona
 from src.route_planner import RoutePlan, reassign_route_for_rewrite, route_plan_with_rewrite
 from src.selling_points import parse_selling_points, selling_points_to_json, summarize_selling_points
-from src.title_diversity import (
-    TITLE_TYPES_ALL,
-    append_title_diversity_audit,
-    pick_template_title,
-)
+from src.title_diversity import TITLE_TYPES_ALL, append_title_diversity_audit, pick_template_title
+from src.copy_structure_diversity import next_body_structure_for_rewrite, next_emoji_style_for_rewrite
 
 # 触发「严格模式」LLM 重写的泄露类检测（正文/标题）
 _LEAK_TRIGGER_TERMS = [
@@ -329,10 +326,15 @@ def _apply_local_title_for_row(
     row_key = f"{rd.get('款号', '')}|local-title|{pos_index}"
     type_repeat = int(row.get("原始行号", pos_index + 1) or 1) % 50 + pos_index
     raw_title = pick_template_title(new_tt, row_key, primary_name, pos_index, type_repeat)
-    title = _limit(sanitize_output_text(raw_title, rd, persona), 26)
+    title = _limit(sanitize_output_text(raw_title, rd, persona), 28)
     body = str(row.get("生成正文", "") or "")
     q = evaluate_copy_quality(title, body, rd, persona, primary, plan0)
-    patch: dict[str, Any] = {"生成标题": title, "标题类型": new_tt, "标题本地优化": "是"}
+    patch: dict[str, Any] = {
+        "生成标题": title,
+        "标题类型": new_tt,
+        "标题结构类型": new_tt,
+        "标题本地优化": "是",
+    }
     patch.update(_pack_quality_for_row(q))
     return patch
 
@@ -373,6 +375,9 @@ def _rewrite_one_llm_job(
         new_plan = route_plan_with_rewrite(plan0, assignment)
         old_title = str(row.get("生成标题", "") or "")
         old_body = str(row.get("生成正文", "") or "")
+        rw_salt = f"{old_title}|{old_body}|{row_salt}"
+        new_bs = next_body_structure_for_rewrite(str(row.get("正文结构类型", "") or ""), rw_salt)
+        new_es = next_emoji_style_for_rewrite(str(row.get("emoji使用方式", "") or "none"), rw_salt)
         gc = rewrite_copy_llm(
             rd,
             persona,
@@ -385,6 +390,8 @@ def _rewrite_one_llm_job(
             use_cache=llm_use_cache,
             cache_dir=llm_cache_dir,
             llm_perf=llm_perf,
+            rewrite_body_structure=new_bs,
+            rewrite_emoji_style=new_es,
         )
         if not gc.llm_success:
             return i, None

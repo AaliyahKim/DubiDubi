@@ -2,6 +2,8 @@
 
 Streamlit 应用：结构化卖点、模板或 OpenAI 兼容接口大模型生成文案、**n-gram 字面相似度 + TF-IDF 语义相似度** 与重复风险提示。
 
+**文案风格、标题/正文结构池、emoji 与禁写规则**见 [PROMPT_STRATEGY.md](PROMPT_STRATEGY.md)（源码锚点：`src/prompt_rules.py`、`src/copy_generator.py`）。
+
 ## 环境
 
 - Python 3.12+（推荐）
@@ -24,7 +26,7 @@ streamlit run app.py
 - 侧栏可开关 **启用语义相似度检测**（默认开），并调节 **语义相似度阈值**（默认 **0.78**）。
 - 与原有 **n-gram 阈值**（「疑似重复阈值」滑块）独立；**是否疑似重复** 为 **标题完全重复**、**n-gram ≥ 阈值**、**语义 ≥ 阈值** 三者的 **OR**。
 - 结果表：**最大相似度** / **最相似行号** 仍表示 **n-gram** 邻居；另含 **最大语义相似度**、**语义最相似行号**、**最相似文本摘要**、**重复原因**、**语义超阈** 等。
-- **未实现**：POC 0.3-B 定向重写（见 `POC_PROGRESS.md`）。
+- **POC 0.3-B**：批内 **定向重写**（重复/质量触发时换表达，见 `src/rewrite_pipeline.py`、`POC_PROGRESS.md`）。
 
 ## 性能验收（POC 0.3-A）
 
