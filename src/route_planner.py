@@ -263,6 +263,10 @@ def reassign_route_for_rewrite(
     if "内容偏短" in tags:
         new_struct = struct_list[(stix + 2) % len(struct_list)]
         new_scene = scene_list[(six + 1) % len(scene_list)]
+    if "正文超长" in tags:
+        new_tone = tone_list[(tnix + 1) % len(tone_list)]
+        new_struct = struct_list[(stix + 1) % len(struct_list)]
+        title_hint = (title_hint + " 正文去空白须≤100字：删套话，保留场景、体感与搭配。").strip()
 
     if "卖点弱" in tags and n > 1:
         pi = (plan.primary_point_index + 1) % n

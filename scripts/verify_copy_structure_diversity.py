@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
+from src.copy_generator import _body_char_count  # noqa: E402
 from src.copy_structure_diversity import count_text_paragraphs  # noqa: E402
 from src.data_loader import read_data  # noqa: E402
 from src.evaluator import process_dataframe  # noqa: E402
@@ -50,7 +51,17 @@ def main() -> None:
         enable_directed_rewrite=False,
     )
 
-    for col in ("标题结构类型", "正文结构类型", "emoji使用方式", "主卖点", "内容角度", "语气变量"):
+    for col in (
+        "标题结构类型",
+        "正文结构类型",
+        "emoji使用方式",
+        "主卖点",
+        "内容角度",
+        "语气变量",
+        "正文字数",
+        "是否正文超长",
+        "正文长度状态",
+    ):
         assert col in out.columns, f"缺少列: {col}"
 
     if n >= 8:
@@ -84,8 +95,10 @@ def main() -> None:
         for w in LOW_QUALITY:
             if w in blob:
                 raise AssertionError(f"含低质营销词: {w}")
+        bc = _body_char_count(str(row.get("生成正文", "") or ""))
+        assert bc <= 100, f"正文超过100字（去空白计）: {bc}"
 
-    print("表达结构多样性验证通过。")
+    assert (out["是否正文超长"].astype(str).str.strip() == "否").all(), "模板生成不应出现正文超长"
     print("标题结构种数:", out["标题结构类型"].nunique())
     print("正文结构种数:", out["正文结构类型"].nunique())
     print("emoji 策略种数:", out["emoji使用方式"].nunique())

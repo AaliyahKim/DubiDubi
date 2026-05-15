@@ -93,6 +93,8 @@ def collect_strict_llm_tags(
     tags: list[str] = []
     if row.get("标题是否重复") == "是":
         tags.append("标题完全重复")
+    if str(row.get("是否正文超长", "")).strip() == "是":
+        tags.append("正文超长")
     try:
         n_sim = float(row.get("最大相似度", 0) or 0)
     except (TypeError, ValueError):
@@ -136,6 +138,8 @@ def build_suggest_optimization_notes(row: pd.Series) -> str:
         parts.append("标题句式与其他稿雷同")
     if row.get("是否内容偏短") == "是":
         parts.append("内容偏短")
+    if str(row.get("是否正文超长", "")).strip() == "是":
+        parts.append("正文超长")
     if row.get("是否卖点弱") == "是":
         parts.append("卖点弱")
     if row.get("是否缺少场景") == "是":
@@ -248,6 +252,7 @@ def _final_pass_ok(row: pd.Series) -> str:
     if row.get("标题是否重复") == "是" or row.get("标题句式是否相似") == "是":
         return "否"
     checks = [
+        "是否正文超长",
         "是否内容偏短",
         "是否卖点弱",
         "是否缺少场景",
@@ -288,6 +293,8 @@ def _pack_quality_for_row(q: dict[str, Any]) -> dict[str, Any]:
     mapping = {
         "body_char_count": "正文字数",
         "is_content_short": "是否内容偏短",
+        "is_body_too_long": "是否正文超长",
+        "body_length_status": "正文长度状态",
         "is_selling_point_weak": "是否卖点弱",
         "is_missing_scene": "是否缺少场景",
         "is_missing_styling_suggestion": "是否缺少搭配建议",
@@ -296,9 +303,15 @@ def _pack_quality_for_row(q: dict[str, Any]) -> dict[str, Any]:
         "has_stiff_persona_insert": "是否人设植入生硬",
     }
     for k, col in mapping.items():
-        if k in q:
-            v = q[k]
-            out[col] = _yes_no(v) if isinstance(v, bool) else v
+        if k not in q:
+            continue
+        v = q[k]
+        if k == "body_length_status":
+            out[col] = str(v)
+        elif isinstance(v, bool):
+            out[col] = _yes_no(v)
+        else:
+            out[col] = v
     return out
 
 

@@ -22,12 +22,16 @@ from src.copy_structure_diversity import (
     FORBIDDEN_EMOJI_CHARS,
     body_instruction,
 )
-from src.prompt_rules import LLM_REWRITE_STYLE_ALIGN, LLM_XHS_INTRO_BLOCK
+from src.prompt_rules import LLM_BODY_LENGTH_RULES, LLM_REWRITE_STYLE_ALIGN, LLM_XHS_INTRO_BLOCK
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(PROJECT_ROOT / ".env")
 
+# 正文长度（与业务「不超过 100 字」一致）：按去空白后的字符数统计，与 `_body_char_count` 相同。
+BODY_MAX_COMPACT_CHARS = 100
+BODY_RECOMMENDED_MIN_CHARS = 60
+BODY_CONTENT_SHORT_THRESHOLD = 39  # ≤39 为「内容偏短」
 
 FORBIDDEN_TERMS = [
     "价格",
@@ -151,6 +155,8 @@ class GeneratedCopy:
     xhs_quality_reason: str = ""
     body_char_count: int = 0
     is_content_short: bool = False
+    is_body_too_long: bool = False
+    body_length_status: str = ""
     is_selling_point_weak: bool = False
     is_missing_scene: bool = False
     is_missing_styling_suggestion: bool = False
@@ -195,6 +201,8 @@ class GeneratedCopy:
             "人设使用说明": self.persona_usage,
             "正文字数": self.body_char_count,
             "是否内容偏短": _yes_no(self.is_content_short),
+            "是否正文超长": _yes_no(self.is_body_too_long),
+            "正文长度状态": self.body_length_status,
             "是否卖点弱": _yes_no(self.is_selling_point_weak),
             "是否缺少场景": _yes_no(self.is_missing_scene),
             "是否缺少搭配建议": _yes_no(self.is_missing_styling_suggestion),
@@ -226,11 +234,61 @@ def _compact_body_len(text: str) -> int:
     return len(re.sub(r"\s+", "", text))
 
 
+def _split_into_sentences_for_trim(text: str) -> list[str]:
+    """按句末标点切句，尽量用于「少砍断语义」的压缩。"""
+    out: list[str] = []
+    buf = ""
+    for ch in text:
+        buf += ch
+        if ch in "。！？；":
+            s = buf.strip()
+            if s:
+                out.append(s)
+            buf = ""
+    if buf.strip():
+        out.append(buf.strip())
+    return out if out else [str(text).strip()]
+
+
 def _limit_body_compact(text: str, max_compact: int) -> str:
-    """按「去空白后的字符数」截断，尽量保留换行分段。"""
-    t = str(text)
+    """按去空白后的字符数压缩至 max_compact；优先保留完整段落与句段，再逐字截断。"""
+    t = str(text).strip()
+    if max_compact < 1:
+        return ""
     if _compact_body_len(t) <= max_compact:
         return t
+
+    paras = [p.strip() for p in re.split(r"\n\s*\n", t) if p.strip()]
+    picked: list[str] = []
+    for p in paras:
+        cand = "\n\n".join(picked + [p]) if picked else p
+        if _compact_body_len(cand) <= max_compact:
+            picked.append(p)
+        else:
+            break
+
+    if picked:
+        head = "\n\n".join(picked)
+        if _compact_body_len(t) > _compact_body_len(head):
+            return head.rstrip() + "…"
+        return head
+
+    # 首段过长：按句贪心拼接，段间仍用空行保持笔记感
+    first = paras[0] if paras else re.sub(r"\s+", " ", t).strip()
+    sents = _split_into_sentences_for_trim(first)
+    acc_s: list[str] = []
+    for s in sents:
+        cand = "\n\n".join(acc_s + [s]) if acc_s else s
+        if _compact_body_len(cand) <= max_compact:
+            acc_s.append(s)
+        else:
+            break
+    if acc_s:
+        joined = "\n\n".join(acc_s)
+        if _compact_body_len(t) > _compact_body_len(joined):
+            return joined.rstrip() + "…"
+        return joined
+
     acc: list[str] = []
     cnt = 0
     for ch in t:
@@ -241,6 +299,18 @@ def _limit_body_compact(text: str, max_compact: int) -> str:
             cnt += 1
         acc.append(ch)
     return "".join(acc).rstrip()
+
+
+def body_length_status_label(body_compact_len: int) -> str:
+    """与结果列「正文长度状态」一致：0～39 内容偏短；40～59 略短；60～100 合格；101+ 正文超长。"""
+    n = int(body_compact_len)
+    if n <= BODY_CONTENT_SHORT_THRESHOLD:
+        return "内容偏短"
+    if n < BODY_RECOMMENDED_MIN_CHARS:
+        return "略短"
+    if n <= BODY_MAX_COMPACT_CHARS:
+        return "合格"
+    return "正文超长"
 
 
 def sanitize_copy(text: str) -> str:
@@ -381,83 +451,82 @@ def _template_body_variants(
     secondary: dict[str, str],
     persona_hint: str,
 ) -> str:
-    mj = (primary.get("卖点名称") or "主卖点").strip()
-    fj = (secondary.get("卖点名称") or "辅卖点").strip()
-    uv = (primary.get("用户价值") or "日常更好穿").strip()
+    mj = _limit((primary.get("卖点名称") or "主卖点").strip(), 12)
+    fj = _limit((secondary.get("卖点名称") or "辅卖点").strip(), 10)
+    uv = _limit((primary.get("用户价值") or "日常更好穿").strip(), 14)
     pd = (primary.get("卖点描述") or uv).strip()
-    pd_short = _limit(pd, 40) if pd else uv
-    sfv = (secondary.get("用户价值") or "").strip()
-    sc = scene or "日常"
+    pd_short = _limit(pd, 22) if pd else uv
+    sfv = _limit((secondary.get("用户价值") or "").strip(), 12)
+    sc = (scene or "日常")[:10]
 
     templates: dict[str, str] = {
         "场景开头 + 卖点体验 + 搭配建议": (
-            f"出门一趟，更在意上身是不是省心。\n\n"
-            f"{mj}带来的体感是{uv}，{pd_short}。\n\n"
-            f"我会用简单下装托一下，整体更松弛；{fj}也能补一点层次。"
+            f"出门一整天更在意上身省不省心。\n\n"
+            f"{mj}带来的体感偏{uv}，{pd_short}。\n\n"
+            f"下装选利落版型托一下，{fj}补层次，鞋包干净不抢戏。"
         ),
         "先结论 + 三点原因 + 适合人群": (
-            f"结论先说：这件属于「耐看、好搭」的那类。\n\n"
-            f"原因①版型线条干净；②{mj}对应{uv}；③{fj}把细节补上不无聊。\n\n"
+            f"结论先说：耐看又好搭的那类。\n\n"
+            f"①版型线条干净②{mj}对应{uv}③{fj}把细节补上。\n\n"
             f"更适合想日常省心、又不想穿得太随便的人。"
         ),
         "今日人设 + 单品细节 + 场景转换": (
-            f"今天想走清爽一点的人设，不靠堆砌单品。\n\n"
-            f"这件的细节在{mj}：{pd_short}。\n\n"
-            f"下班把下装换松一点，气质就从「得体」切到「放松」。"
+            f"今天想走清爽人设，不靠堆单品。\n\n"
+            f"细节落在{mj}：{pd_short}。\n\n"
+            f"下班把下装换松一点，气质从得体切到放松。"
         ),
         "反差开头 + 上身体验 + 搭配落点": (
-            f"以为会很普通，上身反而更精神。\n\n"
+            f"以为普通，上身反而更精神。\n\n"
             f"{mj}的{uv}，贴肤和松量都刚好。\n\n"
-            f"搭配落点：利落下装 + 干净鞋子，{sc}也不突兀。"
+            f"搭配落点：利落裤+干净鞋，{sc}穿也不突兀。"
         ),
         "情绪开头 + 面料体验 + 版型体验": (
-            f"最近很喜欢这种不费力的干净感。\n\n"
-            f"面料贴肤是细腻那一挂，透气也更安心。\n\n"
-            f"版型肩腰线条利落，{mj}的{uv}会更明显。"
+            f"最近很爱这种不费力的干净感。\n\n"
+            f"面料细腻贴肤，走动久了也不闷。\n\n"
+            f"肩腰线条利落，{mj}的{uv}会更明显。"
         ),
         "清单型：喜欢的 3 个点": (
-            f"喜欢的 3 个点：\n\n"
-            f"① {mj}，{uv}。\n\n"
-            f"② {fj}，{sfv or '细节更完整'}。\n\n"
-            f"③ 穿起来不心累，{persona_hint}。"
+            f"喜欢的3个点：\n\n"
+            f"①{mj}，{uv}。\n\n"
+            f"②{fj}，{sfv or '细节更完整'}。\n\n"
+            f"③穿起来不心累，{persona_hint}。"
         ),
         "问题解决型：怕闷/怕显胖/怕普通 → 这件怎么解决": (
-            f"怕穿得闷：我更看面料和松量。\n\n"
-            f"这件的{mj}解决的是{uv}，体感会清爽很多。\n\n"
-            f"想摆脱「太普通」：用鞋包线条抬一下就好。"
+            f"怕闷就看面料和松量。\n\n"
+            f"{mj}解决{uv}，体感清爽很多。\n\n"
+            f"想摆脱太普通：鞋包线条抬一下就好。"
         ),
         "试穿日记型：今天穿去哪 + 上身反馈": (
             f"今天穿去{sc}，节奏很日常。\n\n"
             f"上身反馈：{mj}最明显，{pd_short}。\n\n"
-            f"我会愿意多穿几次，搭配也不用想太复杂。"
+            f"愿意多穿几次，搭配也不用想太复杂。"
         ),
         "细节拆解型：领口/肩线/腰线/面料": (
-            f"领口：更利落，不拖沓。\n\n"
-            f"肩线：干净，整体不垮。\n\n"
-            f"腰线：松量刚好，比例更舒服。\n\n"
-            f"面料：{uv}，{mj}的信息在这块最直观。"
+            f"领口利落不拖沓，肩线干净不垮。\n\n"
+            f"面料{uv}，{mj}在这块最直观。\n\n"
+            f"下装保持简洁，比例更舒服。"
         ),
         "搭配公式型：上装 + 下装 + 鞋包 + 场景": (
             f"上装：突出{mj}。\n\n"
-            f"下装：直筒或垂感长裤，颜色别抢。\n\n"
-            f"鞋包：小白鞋/乐福 + 小包就够。\n\n"
+            f"下装：垂感长裤颜色别抢。\n\n"
+            f"鞋包：小白鞋或乐福+小包。\n\n"
             f"场景：{sc}这样穿很稳。"
         ),
         "人群推荐型：通勤党/小个子/梨形/轻熟风": (
-            f"通勤党会爱它的省心，轻熟也能穿得很稳。\n\n"
-            f"{mj}的{uv}，对梨形/小个子也更友好。\n\n"
-            f"{persona_hint}；下装保持简洁更重要。"
+            f"通勤党会爱它的省心，轻熟也能穿稳。\n\n"
+            f"{mj}的{uv}，梨形小个子更友好。\n\n"
+            f"{persona_hint}，下装保持简洁更重要。"
         ),
         "双场景型：上班能穿，周末也能穿": (
-            f"上班我会穿得更克制，这件能压住场。\n\n"
-            f"周末换松一点下装，松弛感就出来了。\n\n"
+            f"上班穿得更克制，这件能压住场。\n\n"
+            f"周末换松一点下装，松弛感出来。\n\n"
             f"关键还是{mj}：{pd_short}。"
         ),
         "一句话分段型：每段一句，像备忘录": (
             f"体感：{uv}，贴肤不闷。\n\n"
-            f"版型：肩腰线条利落，松量刚好。\n\n"
+            f"版型：肩腰利落，松量刚好。\n\n"
             f"搭配：下装简洁，鞋包干净。\n\n"
-            f"总结：{mj}是主线，{fj}补细节。"
+            f"总结：{mj}主线，{fj}补细节。"
         ),
         "轻 emoji 分段型：每段一个轻标记": (
             f"一段写氛围：干净、松弛、显精神。\n\n"
@@ -465,34 +534,34 @@ def _template_body_variants(
             f"一段写穿法：别复杂，{sc}就好。"
         ),
         "风格解释型：为什么有清冷感/松弛感/韩味": (
-            f"它的清冷感来自线条克制和颜色干净。\n\n"
-            f"松弛感来自松量与面料垂感，不是垮。\n\n"
-            f"想更「韩味」一点：下装保持直线条就好。"
+            f"清冷感来自线条克制和颜色干净。\n\n"
+            f"松弛感来自松量与垂感，不是垮。\n\n"
+            f"想更韩味：下装保持直线条就好。"
         ),
         "体感优先型：舒服、透气、松量、不贴身": (
-            f"舒服是第一：贴肤不糙，日常更愿意穿。\n\n"
+            f"舒服第一：贴肤不糙更愿意穿。\n\n"
             f"透气：走动久了也不闷。\n\n"
-            f"松量：不贴身但有型；{mj}的{uv}更直观。"
+            f"松量不贴身但有型，{mj}的{uv}更直观。"
         ),
         "氛围优先型：颜色、风格、生活场景": (
-            f"颜色很耐看，不抢眼但显干净。\n\n"
-            f"风格偏克制日常，不做作。\n\n"
-            f"落到场景：{sc}穿它很顺；搭配别抢戏。"
+            f"颜色耐看显干净，不抢眼。\n\n"
+            f"风格克制日常不做作。\n\n"
+            f"落到场景：{sc}穿它很顺，搭配别抢戏。"
         ),
         "轻测评型：优点 + 注意点 + 搭配建议": (
             f"优点：{mj}，{uv}。\n\n"
-            f"注意点：别搭太花，容易抢戏。\n\n"
-            f"搭配建议：纯色下装 + 干净鞋包。"
+            f"注意：别搭太花容易抢戏。\n\n"
+            f"搭配：纯色下装+干净鞋包。"
         ),
         "种草结尾型：适合什么日子/什么人": (
-            f"这件的核心是{mj}：{uv}。\n\n"
-            f"中段写清体感与细节：{pd_short}。\n\n"
-            f"更适合想省心通勤、又想有点质感的日子。"
+            f"核心是{mj}：{uv}。\n\n"
+            f"中段把体感写清：{pd_short}。\n\n"
+            f"更适合想省心通勤又想有点质感的日子。"
         ),
         "口语碎碎念型：更像导购本人随手分享": (
-            f"反正我最近常穿它，原因就是省心。\n\n"
-            f"{mj}不是喊口号，{uv}是能感受到的。\n\n"
-            f"我个人会配简单下装，{persona_hint}。"
+            f"反正我最近常穿，就图省心。\n\n"
+            f"{mj}不是喊口号，{uv}能感受到。\n\n"
+            f"我配简单下装，{persona_hint}。"
         ),
     }
     fallback = BODY_STRUCTURE_NAMES[0]
@@ -582,6 +651,8 @@ def build_llm_prompt(
     )
     return (
         LLM_XHS_INTRO_BLOCK
+        + "\n\n"
+        + LLM_BODY_LENGTH_RULES
         + "\n\n你是资深小红书服饰种草内容编辑。"
         "请把商品卖点转译成真实试穿感、生活场景和搭配建议。\n\n"
         "核心目标：标题和正文要像真实小红书服饰分享，真实、克制、有网感、有信息密度，不能像品牌官方广告。\n\n"
@@ -589,10 +660,11 @@ def build_llm_prompt(
         f"1. title_structure 必须与本次指定完全一致：{assigned_title_type}（与 JSON 字段 title_type 同一取值）。\n"
         f"2. body_structure 必须与本次指定完全一致：{assigned_body_structure}（JSON 字段 body_structure 必须与之完全一致）。\n"
         f"3. emoji_style 必须与本次指定完全一致：{assigned_emoji_style}（JSON 字段 emoji_style 必须与之完全一致）。\n"
-        "4. 正文必须按「正文结构说明」组织，且必须有自然分段：优先 2～4 段，段与段之间用换行符 \\n\\n 分隔；"
-        "禁止把所有内容挤成一段长文；每段 1～3 句。\n"
+        "4. 正文必须按「正文结构说明」组织，且必须有自然分段：优先 2～3 段，段与段之间用换行符 \\n\\n 分隔；"
+        "禁止把所有内容挤成一段长文；每段 1～2 短句，口语化。\n"
         "5. 禁止通篇沿用「城市/天气/宏大场景开头 → 商品卖点体验 → 搭配建议」同一种顺序；请按本次 body_structure 指定的叙事顺序展开。\n"
-        "6. 正文目标 120～180 字（不含空白），最长不超过 300 字；不得写成电商详情页或硬广腔。\n"
+        "6. 正文长度（去空白计）：建议 60～100 字，硬性不超过 100 字；超出将由系统截断/压缩，仍须保留场景、主卖点转译与上身感受或搭配建议中的核心信息。"
+        "不得写成电商详情页或硬广腔。\n"
         "7. 禁止低质营销表达：必入、闭眼冲、爆款、神仙单品、绝绝子、YYDS 等。\n"
         "8. 只能使用必买理由结构化结果中已有的卖点信息，不得编造材质、奖项或功效。\n"
         "9. 人设信息只能软植入，不得生硬写身高、体重、尺码数字组合。\n\n"
@@ -624,7 +696,7 @@ def build_llm_prompt(
         "只能输出合法 JSON，不要输出 Markdown、解释、代码块或额外文字。输出格式必须是：\n"
         "{"
         '"title":"12到28字小红书标题",'
-        r'"body":"正文必须用\n\n分段，120到180字为主，最长300字",'
+        r'"body":"正文须\n\n分段，建议60到100字，最多100字",'
         '"content_angle":"内容角度，例如通勤试穿/材质质感/版型包容/搭配建议",'
         f'"title_type":"{assigned_title_type}",'
         f'"title_structure":"{assigned_title_type}",'
@@ -776,7 +848,7 @@ def evaluate_copy_quality(
     plan: RoutePlan,
     raw_title: str | None = None,
     raw_body: str | None = None,
-) -> dict[str, bool | int]:
+) -> dict[str, bool | int | str]:
     final_text = f"{title}\n{body}"
     raw_text = f"{raw_title if raw_title is not None else title}\n{raw_body if raw_body is not None else body}"
     scene_keywords = list(dict.fromkeys([plan.scene, *SCENE_KEYWORDS]))
@@ -786,7 +858,9 @@ def evaluate_copy_quality(
 
     return {
         "body_char_count": body_count,
-        "is_content_short": body_count < 115,
+        "is_content_short": body_count <= BODY_CONTENT_SHORT_THRESHOLD,
+        "is_body_too_long": body_count > BODY_MAX_COMPACT_CHARS,
+        "body_length_status": body_length_status_label(body_count),
         "is_selling_point_weak": not _has_primary_point(final_text, primary),
         "is_missing_scene": not _contains_any(final_text, scene_keywords),
         "is_missing_styling_suggestion": not _contains_any(final_text, STYLING_KEYWORDS),
@@ -870,7 +944,7 @@ def generate_copy_template(
     body_mid = sanitize_body_output_text(body_raw, row, persona)
     title, body_mid = _inject_template_emoji(title, body_mid, es, bs)
     title, body_mid = apply_emoji_style(title, body_mid, es)
-    body = _limit_body_compact(body_mid, 220)
+    body = _limit_body_compact(body_mid, BODY_MAX_COMPACT_CHARS)
 
     quality = evaluate_copy_quality(title, body, row, persona, primary, plan)
 
@@ -941,7 +1015,7 @@ def _generated_copy_from_llm_raw(
     canonical_title_type: str | None = None,
     canonical_body_structure: str | None = None,
     canonical_emoji_style: str | None = None,
-    body_max_compact: int = 300,
+    body_max_compact: int = BODY_MAX_COMPACT_CHARS,
 ) -> GeneratedCopy:
     primary = _point(points, plan.primary_point_index)
     secondary = _point(points, plan.secondary_point_index)
@@ -1068,6 +1142,7 @@ def build_rewrite_llm_prompt(
     primary = _point(points, plan.primary_point_index)
     secondary = _point(points, plan.secondary_point_index)
     primary_name = _point_name(primary)
+    ob_compact = _body_char_count(old_body)
     type_examples = examples_for_title_type(assignment.title_type)
     body_spec = body_instruction(rewrite_body_structure)
     payload = {
@@ -1090,18 +1165,20 @@ def build_rewrite_llm_prompt(
         "新语气变量": plan.tone,
         "新卖点路线": f"{plan.route_id}-{plan.route_name}",
         "该类型参考句式": type_examples,
+        "原正文去空白字数": ob_compact,
         "禁写规则": FORBIDDEN_TERMS,
     }
     return (
         "你是小红书服饰种草编辑，正在进行「定向重写」。请严格使用下方 JSON 中的【新】变量组合，"
         "不得回到原标题/原正文的句子结构与顺序。\n\n"
         f"{LLM_REWRITE_STYLE_ALIGN}\n\n"
+        f"{LLM_BODY_LENGTH_RULES}\n\n"
         "硬规则：\n"
         f"1. 本次标题类型必须为：{assignment.title_type}（JSON 字段 title_type / title_structure 必须与之完全一致）。\n"
         f"2. 本次正文结构类型必须为：{rewrite_body_structure}（JSON 字段 body_structure 必须与之完全一致）。\n"
         f"3. 本次 emoji_style 必须为：{rewrite_emoji_style}（JSON 字段 emoji_style 必须与之完全一致）。\n"
-        "4. 标题长度 12～28 字；正文目标 120～180 字（去空白计），信息密度优先。\n"
-        "5. 正文必须用 \\n\\n 分成 2～4 个自然段，禁止单段挤满全文。\n"
+        "4. 标题长度 12～28 字；正文去空白后建议 60～100 字，硬性不超过 100 字；若原稿超长，请压缩套话并保留场景、体感与搭配。\n"
+        "5. 正文必须用 \\n\\n 分成 2～3 个自然段，短句口语化，禁止单段挤满全文。\n"
         "6. 只写结构化卖点里已有的信息，禁止虚构材质、功能、奖项或效果承诺。\n"
         "7. 标题与正文禁止出现：款号、SKU、DA 工号、导购姓名、导购 ID、门店编号、价格、库存、联系方式。\n"
         "8. 禁止劣质标题与电商腔：试穿后发现综合卖点、必入爆款、闭眼冲、神仙单品、高级舒适百搭时尚单品等。\n"
@@ -1111,7 +1188,7 @@ def build_rewrite_llm_prompt(
         "只输出合法 JSON，格式：\n"
         "{"
         '"title":"",'
-        r'"body":"须含\n\n分段",'
+        r'"body":"须含\n\n分段，建议60到100字，最多100字",'
         '"content_angle":"",'
         f'"title_type":"{assignment.title_type}",'
         f'"title_structure":"{assignment.title_type}",'
@@ -1195,7 +1272,7 @@ def rewrite_copy_llm(
                         canonical_title_type=assignment.title_type,
                         canonical_body_structure=rbs,
                         canonical_emoji_style=res,
-                        body_max_compact=180,
+                        body_max_compact=BODY_MAX_COMPACT_CHARS,
                     )
                     if llm_perf is not None:
                         llm_perf.record_rewrite_cache_hit()
@@ -1244,7 +1321,7 @@ def rewrite_copy_llm(
             canonical_title_type=assignment.title_type,
             canonical_body_structure=rbs,
             canonical_emoji_style=res,
-            body_max_compact=180,
+            body_max_compact=BODY_MAX_COMPACT_CHARS,
         )
         if use_cache:
             write_cached_raw(rw_dir, key, model, raw_content)

@@ -2,7 +2,7 @@
 
 Streamlit 应用：结构化卖点、模板或 OpenAI 兼容接口大模型生成文案、**n-gram 字面相似度 + TF-IDF 语义相似度** 与重复风险提示。
 
-**文案风格、标题/正文结构池、emoji 与禁写规则**见 [PROMPT_STRATEGY.md](PROMPT_STRATEGY.md)（源码锚点：`src/prompt_rules.py`、`src/copy_generator.py`）。
+**文案与 Prompt 策略**见 [PROMPT_STRATEGY.md](PROMPT_STRATEGY.md)（源码锚点：`src/prompt_rules.py`、`src/copy_generator.py`）。**小红书正文**在 POC 中按「去空白字符数」统计：**建议 60～100 字，最多不超过 100 字**；结果表含 `正文字数`、`正文长度状态`、`是否正文超长`、`是否内容偏短`。
 
 ## 环境
 
@@ -61,6 +61,8 @@ python3 scripts/benchmark_30_rows.py --workers 6 --rows 30
 ```bash
 python3 -m compileall -x '/\.venv/' -q .
 python3 scripts/verify_semantic_dedup.py
+python3 scripts/verify_body_length_limit.py
+python3 scripts/verify_copy_structure_diversity.py
 ```
 
 可选：使用示例 CSV 跑通 LLM 与缓存（需有效 `.env`）：

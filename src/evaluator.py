@@ -39,6 +39,8 @@ def _ensure_structure_audit_columns(df: pd.DataFrame) -> pd.DataFrame:
         "主卖点",
         "内容角度",
         "语气变量",
+        "是否正文超长",
+        "正文长度状态",
     ):
         if col not in out.columns:
             out[col] = ""

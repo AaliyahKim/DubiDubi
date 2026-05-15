@@ -46,6 +46,18 @@ def _repeat_risk_status_label(row: pd.Series) -> str:
     return "低风险"
 
 
+def _business_body_length_status(tech_status: str) -> str:
+    """技术列「正文长度状态」→ 业务可读：合格 / 略短 / 超长。"""
+    s = str(tech_status or "").strip()
+    if s == "合格":
+        return "合格"
+    if s == "正文超长":
+        return "超长"
+    if s in ("略短", "内容偏短"):
+        return "略短"
+    return "—"
+
+
 def _guide_display_cell(row: pd.Series) -> str:
     name = str(row.get("导购姓名", "") or "").strip()
     da = str(row.get("DA工号", "") or "").strip()
@@ -64,20 +76,22 @@ def _guide_display_cell(row: pd.Series) -> str:
 def _business_summary_table(df: pd.DataFrame) -> pd.DataFrame:
     """业务演示用列（不改写底层 result_df）。"""
     main_sp = "使用主卖点" if "使用主卖点" in df.columns else "主卖点名称"
-    out = pd.DataFrame(
-        {
-            "导购标识或导购ID": df.apply(_guide_display_cell, axis=1),
-            "款号": df["款号"] if "款号" in df.columns else "",
-            "标题": df["生成标题"] if "生成标题" in df.columns else "",
-            "正文": df["生成正文"] if "生成正文" in df.columns else "",
-            "主卖点": df[main_sp] if main_sp in df.columns else "",
-            "内容角度": df["内容角度"] if "内容角度" in df.columns else "",
-            "重复原因": df["重复原因"] if "重复原因" in df.columns else "",
-            "是否重写": df["是否触发重写"] if "是否触发重写" in df.columns else "否",
-            "重复风险状态": df.apply(_repeat_risk_status_label, axis=1),
-        }
-    )
-    return out
+    cols: dict[str, object] = {
+        "导购标识或导购ID": df.apply(_guide_display_cell, axis=1),
+        "款号": df["款号"] if "款号" in df.columns else "",
+        "标题": df["生成标题"] if "生成标题" in df.columns else "",
+        "正文": df["生成正文"] if "生成正文" in df.columns else "",
+        "主卖点": df[main_sp] if main_sp in df.columns else "",
+        "内容角度": df["内容角度"] if "内容角度" in df.columns else "",
+        "重复原因": df["重复原因"] if "重复原因" in df.columns else "",
+        "是否重写": df["是否触发重写"] if "是否触发重写" in df.columns else "否",
+        "重复风险状态": df.apply(_repeat_risk_status_label, axis=1),
+    }
+    if "正文字数" in df.columns:
+        cols["正文字数"] = df["正文字数"]
+    if "正文长度状态" in df.columns:
+        cols["正文长度状态"] = df["正文长度状态"].astype(str).map(_business_body_length_status)
+    return pd.DataFrame(cols)
 
 
 def _rewrite_explain_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -347,6 +361,8 @@ with tabs[0]:
             "生成正文",
             "正文字数",
             "是否内容偏短",
+            "是否正文超长",
+            "正文长度状态",
             "是否卖点弱",
             "是否缺少场景",
             "是否缺少搭配建议",

@@ -51,9 +51,8 @@ def _mock_rewrite_gc(
         primary = _point(points, plan.primary_point_index)
         title = f"性能测试换题十五字不重复{hash(old_title) % 10000:04d}"
         body = (
-            "换写后正文：场景从通勤切到周末，再写面料触感与版型松弛度，"
-            "给一条下装搭配，最后点到适合不想费力穿搭的人。"
-            f"后缀区分{hash(old_body) % 100000}。"
+            "换写后：周末场景一句，面料触感一句，下装搭配一句，"
+            f"适合省心穿搭。尾标{hash(old_body) % 100000}。"
         )
         q = evaluate_copy_quality(title, body, row, persona, primary, plan)
         return GeneratedCopy(
